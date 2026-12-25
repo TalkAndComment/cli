@@ -1,7 +1,10 @@
+import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import path from 'node:path';
 import { roundReference } from './artifact.js';
 import { resolveKey } from './credentials.js';
 import { doctor, planName, roundsText } from './doctor.js';
 import { EdgeClient, LIMITS, PERSONAL_KEY } from './edge-client.js';
+import { ENGINE_LIMITS, ENGINE_SCHEMA, readEnginePass } from './engine.js';
 import { AgentKitError, asAgentKitError, EXIT } from './errors.js';
 import { serveMcp } from './mcp/server.js';
 import { readNote } from './read.js';
@@ -11,8 +14,12 @@ import { fence, plainText, safeJson } from './untrusted.js';
 import { resolveBaseUrl, resolveEdgeUrl } from './url-policy.js';
 import { VERSION } from './version.js';
 export const WAIT_DEFAULTS = { timeoutMs: 10 * 60_000, maxTimeoutMs: 60 * 60_000, intervalMs: 5_000, minIntervalMs: 1_000, maxIntervalMs: 60_000 };
-const BOOLEAN_FLAGS = { json: true, 'allow-local': true, help: true, version: true, debug: true };
-const VALUE_FLAGS = { format: true, title: true, prompt: true, choice: true, timeout: true, interval: true, after: true, summary: true, status: true, from: true };
+const GLOBAL_FLAGS = ['json', 'allow-local', 'help', 'version', 'debug'];
+const BOOLEAN_FLAGS = { json: true, 'allow-local': true, help: true, version: true, debug: true, replace: true };
+const VALUE_FLAGS = {
+    format: true, title: true, prompt: true, choice: true, timeout: true, interval: true, after: true, summary: true, status: true, from: true,
+    'download-screens': true, engine: true, name: true, file: true,
+};
 const COMMAND_FLAGS = {
     read: ['format'],
     capture: ['title'],
@@ -22,7 +29,9 @@ const COMMAND_FLAGS = {
     respond: ['summary', 'status', 'from'],
     'rounds list': [],
     'rounds pull': ['after'],
+    'rounds inspect': ['download-screens'],
     'rounds reply': ['summary', 'status', 'from'],
+    'engine push': ['from', 'engine', 'name', 'file', 'replace'],
     login: [],
     logout: [],
     whoami: [],
@@ -48,6 +57,8 @@ Your key (Pro, with a seat in the private alpha):
 Review rounds (Pro, with a seat in the private alpha):
   rounds list                    List your open and closed rounds
   rounds pull <round>            Print every note on a round, ready to hand to an agent
+  rounds inspect <round>         Show a round's screens, save them, and list review findings
+  engine push <round> --from ..  Post a review engine's findings; you accept or dismiss each one
   rounds reply <round>           Tell reviewers what changed; marks the feedback addressed
   capture <url>                  Capture a public page and open a round
   recapture <round> --from <n>   Capture the updated page as the next version on the same link
@@ -68,7 +79,7 @@ Environment:
   TAC_API_KEY    tac_pk_ personal agent key (Pro). Wins over the key saved by login; never printed.
 
 Exit codes: 0 ok, 1 failure, 2 usage, 3 auth, 4 unsafe URL, 5 upstream, 6 wait timed out,
-            7 agent offline, 8 round closed or moved to a newer version`,
+            7 agent offline, 8 round closed, moved to a newer version, or already reviewed by the engine`,
     read: `Usage: talkandcomment read <url-or-uid> [--format json|md] [--json]
 
 Fetches /p/<uid>.json (or .md) from talkandcomment.com and prints the title, duration and
@@ -92,7 +103,7 @@ Exit 0 feedback/approved, 6 timed out, 7 agent offline, 5 capture failed, 8 roun
     respond: `Usage: talkandcomment respond <round_id> --summary <text> [--status addressed|needs_info|declined] [--from <version>] [--json]
 
 Writes the agent's receipt (what changed, what is next) back to the round.`,
-    rounds: `Usage: talkandcomment rounds list | pull <round> | reply <round> --summary <text>
+    rounds: `Usage: talkandcomment rounds list | pull <round> | inspect <round> | reply <round> --summary <text>
 
 See talkandcomment rounds <command> --help.`,
     'rounds list': `Usage: talkandcomment rounds list [--json]
@@ -101,8 +112,27 @@ Lists up to 100 unexpired rounds, open first, with their status and review link.
     'rounds pull': `Usage: talkandcomment rounds pull <round> [--after <cursor>] [--json]
 
 Prints every note on the round: text, voice transcript, version and where it points on the screen.
-The notes come between markers because other people wrote them. Pass the printed cursor as --after
-to get only what is new.`,
+Findings from a review engine that someone accepted come with them, every time. All of it is between
+markers because other people wrote it. Pass the printed cursor as --after to get only new notes.`,
+    'rounds inspect': `Usage: talkandcomment rounds inspect <round> [--download-screens <dir>] [--json]
+
+Lists the screens of the round's latest version with their ids, and every finding review engines left on
+it, decided or not. --download-screens saves the pictures in <dir>, private screenshots included.`,
+    engine: `Usage: talkandcomment engine push <round> --from <version> --engine <id> --file <findings.json>
+
+See talkandcomment engine push --help.`,
+    'engine push': `Usage: talkandcomment engine push <round> --from <version> --engine <id> [--name <label>] --file <findings.json> [--replace] [--json]
+
+Posts up to ${ENGINE_LIMITS.findings} findings from a review engine on the version it looked at. They are advice: the round's owner
+accepts or dismisses each one on the page, and rounds pull returns the accepted ones. Clients never see them.
+
+The file is ${ENGINE_SCHEMA} JSON: a list of findings, or { "engine_version", "summary", "findings" }.
+A finding: { "screen_id", "geometry", "priority": "P1|P2|P3", "label", "title", "task", "observation", "impact",
+"suggestion", "refuted_by", "evidence": [], "source" }. Take screen_id from rounds inspect. geometry is
+{ "kind": "region", "x", "y", "width", "height" } or { "kind": "pin", "point": { "x", "y" } }, from 0 to 1.
+
+An engine reviews a version once. Sending the same file again changes nothing. --replace posts a new set
+while nobody has decided on or answered the first.`,
     'rounds reply': `Usage: talkandcomment rounds reply <round> --summary <text> [--status addressed|needs_info|declined] [--from <version>] [--json]
 
 Posts what changed. Status defaults to addressed. Pass --from with the version you worked from once
@@ -165,7 +195,7 @@ function parseArgs(argv) {
         }
     }
     const [first = '', ...rest] = positionals;
-    const command = first === 'rounds' && rest.length ? `rounds ${rest.shift()}` : first;
+    const command = (first === 'rounds' || first === 'engine') && rest.length ? `${first} ${rest.shift()}` : first;
     return { command, positionals: rest, flags };
 }
 function one(parsed, name) {
@@ -239,8 +269,15 @@ function whereText(geometry) {
         return null;
     if (geometry.kind === 'pin')
         return `pin ${percent(geometry.point.x)} across, ${percent(geometry.point.y)} down`;
-    const { x, y, w, h } = geometry.box;
-    return `drawing ${percent(x)}-${percent(x + w)} across, ${percent(y)}-${percent(y + h)} down`;
+    const { x, y, w, h } = geometry.kind === 'region' ? { ...geometry, w: geometry.width, h: geometry.height } : geometry.box;
+    return `${geometry.kind} ${percent(x)}-${percent(x + w)} across, ${percent(y)}-${percent(y + h)} down`;
+}
+const indented = (text) => text.split('\n').map(line => `  ${line}`);
+function findingLines(finding, decided) {
+    const facts = [finding.ref, finding.engine_name, finding.priority, finding.label, `v${finding.version}`, whereText(finding.geometry), `screen ${finding.screen_id}`, ...(decided ? [finding.disposition] : [])];
+    const parts = [['Observed', finding.observation], ['Why it matters', finding.impact], ['Suggested change', finding.suggestion], ['Task', finding.task],
+        ['Wrong if', finding.refuted_by], ['Evidence', finding.evidence.join('; ')], ['Source', finding.source]];
+    return [`- [${facts.join(' · ')}]`, ...indented([finding.title, ...parts.filter(([, text]) => text).map(([name, text]) => `${name}: ${text}`)].join('\n'))];
 }
 function noteLines(note, version) {
     const facts = [
@@ -251,7 +288,7 @@ function noteLines(note, version) {
         note.screen_id ? `screen ${note.screen_id}` : null,
     ].filter(fact => fact !== null);
     const body = [note.text, note.transcript ? `(voice) ${note.transcript}` : ''].filter(Boolean).join('\n');
-    return [`- [${facts.join(' · ')}]`, ...(body || '(no text)').split('\n').map(line => `  ${line}`)];
+    return [`- [${facts.join(' · ')}]`, ...indented(body || '(no text)')];
 }
 function feedbackText(page, lead) {
     const { round } = page;
@@ -260,11 +297,52 @@ function feedbackText(page, lead) {
     const quoted = [
         ...(round.title ? [`Title: ${round.title}`] : []),
         ...page.submissions.flatMap(s => [`${s.reviewer ?? 'Reviewer'} · ${s.created_at}`, ...s.notes.flatMap(note => noteLines(note, s.version))]),
+        ...(page.findings ? ['Accepted findings', ...page.findings.flatMap(finding => findingLines(finding, false))] : []),
     ];
+    if (page.findings)
+        lines.push(`Accepted findings from review engines: ${page.findings.length}. The round's owner chose these to be fixed.`);
+    if (page.findings_omitted)
+        lines.push(`Accepted on older versions but too long to include: ${page.findings_omitted}. Read them on the round's page.`);
     if (quoted.length)
         lines.push('', fence(quoted.join('\n')));
     lines.push('', `cursor: ${page.cursor}${page.has_more ? ' (more notes waiting; run again with --after)' : ''}`);
     return lines.join('\n');
+}
+function inspectText({ round, screens, engine_passes }, files) {
+    const lines = [`Round ${round.id} · ${round.version ? `Version ${round.version}, ${round.state}` : round.state} · ${round.url}`];
+    for (const { id, device, viewport } of screens)
+        lines.push(`${device.padEnd(7)}  ${viewport.w}x${viewport.h}  screen ${id}${files.has(id) ? `  ${files.get(id)}` : ''}`);
+    if (!screens.length)
+        lines.push(`No screens on this version yet${round.snapshot ? ` (${round.snapshot.failure ?? round.snapshot.state})` : ''}.`);
+    const quoted = [
+        ...(round.title ? [`Title: ${round.title}`] : []),
+        ...engine_passes.flatMap(pass => [`${pass.engine_name}${pass.engine_version ? ` ${pass.engine_version}` : ''}${pass.summary ? `: ${pass.summary}` : ''}`, ...pass.findings.flatMap(finding => findingLines(finding, true))]),
+    ];
+    if (!engine_passes.length)
+        lines.push('No findings from a review engine yet.');
+    if (quoted.length)
+        lines.push('', fence(quoted.join('\n')));
+    return lines.join('\n');
+}
+async function readFindings(file) {
+    let text;
+    try {
+        const { size } = await stat(file);
+        if (size > 4 * ENGINE_LIMITS.bytes)
+            throw new AgentKitError('usage', `The findings file is over ${4 * ENGINE_LIMITS.bytes / 1024} KiB.`);
+        text = await readFile(file, 'utf8');
+    }
+    catch (error) {
+        if (error instanceof AgentKitError)
+            throw error;
+        throw new AgentKitError('usage', 'Could not read the findings file.');
+    }
+    try {
+        return JSON.parse(text);
+    }
+    catch {
+        throw new AgentKitError('usage', 'The findings file is not JSON.');
+    }
 }
 function roundsListText(rounds) {
     if (!rounds.length)
@@ -292,12 +370,14 @@ export async function runCli(argv, io) {
             return parsed.command || parsed.flags.has('help') ? EXIT.ok : EXIT.usage;
         }
         if (parsed.command === 'rounds')
-            throw new AgentKitError('usage', 'rounds needs a command: list, pull or reply.');
+            throw new AgentKitError('usage', 'rounds needs a command: list, pull, inspect or reply.');
+        if (parsed.command === 'engine')
+            throw new AgentKitError('usage', 'engine needs a command: push.');
         const allowed = Object.hasOwn(COMMAND_FLAGS, parsed.command) ? COMMAND_FLAGS[parsed.command] : undefined;
         if (!allowed)
             throw new AgentKitError('usage', `Unknown command "${parsed.command.slice(0, 40)}". Run talkandcomment --help.`);
         for (const name of parsed.flags.keys()) {
-            if (!Object.hasOwn(BOOLEAN_FLAGS, name) && !allowed.includes(name))
+            if (!GLOBAL_FLAGS.includes(name) && !allowed.includes(name))
                 throw new AgentKitError('usage', `${parsed.command} does not take --${name}.`);
         }
         const allowLocal = parsed.flags.has('allow-local');
@@ -365,6 +445,40 @@ export async function runCli(argv, io) {
                 const after = cursorFlag(parsed);
                 const page = await (await client()).pull(roundId, after);
                 print(page, page.submissions.length ? feedbackText(page) : feedbackText(page, after ? 'No new notes.' : 'No notes yet.'));
+                return EXIT.ok;
+            }
+            case 'rounds inspect': {
+                const roundId = roundReference(positional(parsed, 'round id'));
+                const dir = one(parsed, 'download-screens');
+                if (dir === '')
+                    throw new AgentKitError('usage', '--download-screens needs a folder.');
+                const edge = await client();
+                const detail = await edge.roundDetail(roundId);
+                const files = new Map();
+                for (const { id, device } of dir === undefined ? [] : detail.screens) {
+                    const { mime, bytes } = await edge.downloadAsset(roundId, id);
+                    const file = path.join(path.resolve(dir), `v${detail.round.version ?? 1}-${device}-${id}.${mime === 'image/png' ? 'png' : 'jpg'}`);
+                    try {
+                        await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+                        await rm(file, { force: true });
+                        await writeFile(file, bytes, { flag: 'wx', mode: 0o600 });
+                    }
+                    catch {
+                        throw new AgentKitError('storage', 'Could not save the screens in that folder.');
+                    }
+                    files.set(id, file);
+                }
+                print({ ...detail, screens: detail.screens.map(screen => ({ ...screen, ...(files.has(screen.id) ? { file: files.get(screen.id) } : {}) })) }, inspectText(detail, files));
+                return EXIT.ok;
+            }
+            case 'engine push': {
+                const roundId = roundReference(positional(parsed, 'round id'));
+                const from = fromVersion(parsed), engine = one(parsed, 'engine'), file = one(parsed, 'file');
+                if (from === undefined || engine === undefined || file === undefined)
+                    throw new AgentKitError('usage', 'engine push needs --from <version>, --engine <id> and --file <findings.json>.');
+                const pass = readEnginePass(await readFindings(file), { from, engine, name: one(parsed, 'name') });
+                const receipt = await (await client()).postEnginePass(roundId, pass, { replace: parsed.flags.has('replace') });
+                print({ round_id: roundId, ...receipt }, `${receipt.replayed ? 'Already there' : 'Posted'}: ${receipt.findings.map(finding => finding.ref).join(', ')} from ${receipt.engine_id} on version ${receipt.version}.\nAccept or dismiss them at https://tac.so/r/${roundId}`);
                 return EXIT.ok;
             }
             case 'login': {

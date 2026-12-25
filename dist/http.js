@@ -1,11 +1,15 @@
 import { AgentKitError } from './errors.js';
 export async function boundedRequest(url, init, options) {
+    const { status, contentType, bytes } = await boundedBytes(url, init, options);
+    return { status, contentType, body: new TextDecoder().decode(bytes) };
+}
+export async function boundedBytes(url, init, options) {
     const target = new URL(url);
     const timeout = AbortSignal.timeout(options.timeoutMs);
     const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
     const label = `${init.method} ${target.origin}${target.pathname}`;
     try {
-        const response = await options.fetch(url, { ...init, redirect: 'manual', credentials: 'omit', signal });
+        const response = await options.fetch(url, { redirect: 'manual', ...init, credentials: 'omit', signal });
         options.debug?.(`${label} -> ${response.status}`);
         if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
             await response.body?.cancel();
@@ -20,8 +24,8 @@ export async function boundedRequest(url, init, options) {
             await response.body?.cancel();
             throw new AgentKitError('too_large', `The response from ${target.origin} exceeds ${options.maxBytes} bytes.`);
         }
-        const body = await readCapped(response, options.maxBytes, target.origin);
-        return { status: response.status, contentType: (response.headers.get('content-type') ?? '').toLowerCase(), body };
+        const bytes = await readCapped(response, options.maxBytes, target.origin);
+        return { status: response.status, contentType: (response.headers.get('content-type') ?? '').toLowerCase(), bytes };
     }
     catch (error) {
         if (error instanceof AgentKitError)
@@ -35,7 +39,7 @@ export async function boundedRequest(url, init, options) {
 }
 async function readCapped(response, maxBytes, origin) {
     if (!response.body)
-        return '';
+        return new Uint8Array();
     const reader = response.body.getReader();
     const chunks = [];
     let total = 0;
@@ -56,7 +60,7 @@ async function readCapped(response, maxBytes, origin) {
         bytes.set(chunk, offset);
         offset += chunk.byteLength;
     }
-    return new TextDecoder().decode(bytes);
+    return bytes;
 }
 export function parseJsonBody(result, origin) {
     if (!result.contentType.includes('json'))

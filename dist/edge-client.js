@@ -1,11 +1,16 @@
+import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { parseContext, parseGeometry } from './artifact.js';
+import { parseContext, parseGeometry, parseViewport } from './artifact.js';
+import { parseFinding, parsePass } from './engine.js';
 import { AgentKitError } from './errors.js';
-import { boundedRequest, isRecord, parseJsonBody } from './http.js';
+import { boundedBytes, boundedRequest, isRecord, parseJsonBody } from './http.js';
 import { assertRoundId, checkCaptureTarget, resolveBaseUrl, resolveEdgeUrl, ROUND_ID } from './url-policy.js';
 export const EDGE_PATHS = {
     exchange: '/api/v3/auth/edge_token',
     rounds: '/api/agent/rounds',
+    round: (id) => `/api/agent/rounds/${id}`,
+    asset: (id, asset) => `/api/agent/rounds/${id}/assets/${asset}`,
+    enginePasses: (id, replace) => `/api/agent/rounds/${id}/engine-passes${replace ? '?replace=true' : ''}`,
     versions: (id) => `/api/agent/rounds/${id}/versions`,
     questions: (id) => `/api/agent/rounds/${id}/questions`,
     feedback: (id, after) => `/api/agent/rounds/${id}/feedback?after=${after}`,
@@ -15,6 +20,8 @@ export const PERSONAL_KEY = /^tac_pk_[A-Za-z0-9_-]{43}$/;
 const JWT = /^[A-Za-z0-9_-]{1,2048}\.[A-Za-z0-9_-]{1,4096}\.[A-Za-z0-9_-]{1,1024}$/;
 const CODE = /^[a-z_]{1,40}$/;
 const MAX_EDGE_BYTES = 1024 * 1024;
+export const MAX_SCREEN_BYTES = 10 * 1024 * 1024;
+const SCREEN_TIMEOUT_MS = 60_000;
 const TOKEN_SKEW_MS = 30_000;
 const PULL_MAX_PAGES = 20;
 export const LIMITS = { prompt: 4000, summary: 20_000, title: 200, choices: 10, choice: 200 };
@@ -117,14 +124,39 @@ function parseFeedback(value) {
     const round = parseRound(value.round);
     if (round.approved_version != null && value.writes_closed !== true)
         throw bad('open approval');
+    const findings = value.findings === undefined ? [] : value.findings;
+    if (!Array.isArray(findings) || findings.length > 500)
+        throw bad('findings');
     return {
         trust: 'untrusted',
         round,
         submissions: value.submissions.map(submission => parseSubmission(submission, round.id)),
+        ...(findings.length ? { findings: findings.map(parseFinding) } : {}),
+        ...(value.findings_omitted ? { findings_omitted: safeInt(value.findings_omitted, 'findings count') } : {}),
         cursor: safeInt(value.cursor, 'cursor'),
         has_more: value.has_more === true,
         writes_closed: value.writes_closed === true,
     };
+}
+function parseDetail(value) {
+    if (!isRecord(value) || !Array.isArray(value.assets) || value.assets.length > 20 || !Array.isArray(value.engine_passes) || value.engine_passes.length > 20)
+        throw bad('round detail');
+    return {
+        trust: 'untrusted',
+        round: parseRound(value.round),
+        screens: value.assets.map(asset => {
+            const viewport = isRecord(asset) ? parseViewport(asset.viewport) : null;
+            if (!isRecord(asset) || typeof asset.id !== 'string' || !ROUND_ID.test(asset.id) || typeof asset.revision_id !== 'string' || !ROUND_ID.test(asset.revision_id) ||
+                (asset.device !== 'desktop' && asset.device !== 'phone') || !viewport)
+                throw bad('screen');
+            return { id: asset.id, device: asset.device, viewport, revision_id: asset.revision_id };
+        }),
+        engine_passes: value.engine_passes.map(parsePass),
+    };
+}
+function imageType(bytes) {
+    const starts = (...magic) => magic.every((byte, i) => bytes[i] === byte);
+    return starts(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a) ? 'image/png' : starts(0xff, 0xd8, 0xff) ? 'image/jpeg' : null;
 }
 const epochIso = (value) => typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value < 1e11 ? new Date(value * 1000).toISOString() : null;
 const positiveInt = (value) => (typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : null);
@@ -257,20 +289,22 @@ export class EdgeClient {
         this.token = { value: body.token, until: this.now() + lifetime };
         return body.token;
     }
-    async edge(method, path, payload, signal) {
+    async signed(send, signal) {
         const token = (force) => untilAborted(this.edgeToken(force), signal);
-        const send = async (token) => boundedRequest(`${this.edgeUrl}${path}`, {
+        const result = await send(await token());
+        return result.status === 401 ? send(await token(true)) : result;
+    }
+    async edge(method, path, payload, signal, headers = {}) {
+        const result = await this.signed(token => boundedRequest(`${this.edgeUrl}${path}`, {
             method,
             headers: {
                 Authorization: `Bearer ${token}`,
                 Accept: 'application/json',
                 ...(payload === undefined ? {} : { 'Content-Type': 'application/json' }),
+                ...headers,
             },
             ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
-        }, this.http(MAX_EDGE_BYTES, signal));
-        let result = await send(await token());
-        if (result.status === 401)
-            result = await send(await token(true));
+        }, this.http(MAX_EDGE_BYTES, signal)), signal);
         if (result.status >= 200 && result.status < 300)
             return result;
         throw this.edgeError(result);
@@ -296,6 +330,12 @@ export class EdgeClient {
             return new AgentKitError('not_found', 'Round not found for this account.', s);
         if (s === 409 && code === 'stale_version')
             return new AgentKitError('stale_version', 'The round has moved to a newer version. Pull it again and pass that version.', s);
+        if (s === 409 && code === 'engine_pass_exists') {
+            return new AgentKitError('engine_pass_exists', 'This engine already reviewed this version. Replace its findings while nobody has decided on or answered them, or capture a new version.', s);
+        }
+        if (s === 400 && code === 'invalid_finding') {
+            return new AgentKitError('usage', 'tac.so refused these findings (invalid_finding). Shorten them, and leave out addresses, links and keys: agents read each one as [redacted], which counts towards the size.', s);
+        }
         if (s === 409 || s === 410)
             return new AgentKitError('round_closed', `The round no longer accepts this action${suffix}.`, s);
         if (s === 429)
@@ -317,6 +357,35 @@ export class EdgeClient {
         if (!isRecord(value) || !Array.isArray(value.rounds) || value.rounds.length > 200)
             throw bad('round list');
         return value.rounds.map(parseSummary);
+    }
+    async roundDetail(roundId, signal) {
+        assertRoundId(roundId);
+        const detail = parseDetail(this.json(await this.edge('GET', EDGE_PATHS.round(roundId), undefined, signal)));
+        if (detail.round.id !== roundId)
+            throw bad('round');
+        return detail;
+    }
+    async downloadAsset(roundId, screenId, { maxBytes = MAX_SCREEN_BYTES, signal } = {}) {
+        assertRoundId(roundId);
+        if (!ROUND_ID.test(screenId))
+            throw new AgentKitError('usage', 'A screen id comes from rounds inspect.');
+        const result = await this.signed(token => boundedBytes(`${this.edgeUrl}${EDGE_PATHS.asset(roundId, screenId)}`, { method: 'GET', headers: { Authorization: `Bearer ${token}`, Accept: 'image/png, image/jpeg' }, redirect: 'error' }, { ...this.http(Math.min(maxBytes, MAX_SCREEN_BYTES), signal), timeoutMs: this.options.timeoutMs ?? SCREEN_TIMEOUT_MS }), signal);
+        if (result.status !== 200)
+            throw this.edgeError({ ...result, body: new TextDecoder().decode(result.bytes.subarray(0, 4096)) });
+        const mime = imageType(result.bytes);
+        if (!mime)
+            throw bad('picture');
+        return { mime, bytes: result.bytes };
+    }
+    async postEnginePass(roundId, pass, { replace = false, signal } = {}) {
+        assertRoundId(roundId);
+        const key = createHash('sha256').update(JSON.stringify([roundId, pass])).digest('hex');
+        const result = await this.edge('POST', EDGE_PATHS.enginePasses(roundId, replace), pass, signal, { 'Idempotency-Key': `tac-${key}` });
+        const value = this.json(result);
+        const { id, version, engine_id, findings } = parsePass(isRecord(value) ? value.engine_pass : undefined);
+        if (version !== pass.expected_version || engine_id !== pass.engine_id || findings.length !== pass.findings.length)
+            throw bad('engine pass');
+        return { pass_id: id, version, engine_id, findings: findings.map(({ id, ref, rank }) => ({ id, ref, rank })), replayed: result.status === 200 };
     }
     async capture(pageUrl, title, signal) {
         const url = checkCaptureTarget(pageUrl, this.options.allowLocal);

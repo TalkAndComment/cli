@@ -5,6 +5,7 @@
 Please report security issues privately to **support@talkandcomment.com** rather than opening a public GitHub issue.
 
 Include:
+
 - Steps to reproduce or a minimal proof of concept
 - Your `@talkandcomment/cli` version (`talkandcomment --version`) and Node.js version (`node --version`)
 

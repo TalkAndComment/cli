@@ -94,7 +94,7 @@ for."_ Or run the steps yourself:
 ```bash
 talkandcomment capture https://preview.example.com --title "Homepage"   # prints the round and its link
 talkandcomment rounds list
-talkandcomment rounds pull <round>            # every note, ready to paste into an agent
+talkandcomment rounds pull <round>            # every note and accepted finding, ready to paste into an agent
 # ...change the site, deploy it to the same URL...
 talkandcomment recapture <round> --from 1     # version 2, same link
 talkandcomment rounds reply <round> --from 2 --summary "Headline fits on phones now."
@@ -109,18 +109,71 @@ Name the version you worked from with `--from`. If the round has moved on, the c
 `stale_version` and posts nothing. A reply defaults to `--status addressed`; use `needs_info` or
 `declined` when that is the truth. Only a person can approve a round.
 
+## Let a review engine look first
+
+A review engine is any program or agent skill that looks at the pictures of a round and says what it
+would change: a design review, an accessibility checker, a check in CI. Its findings appear on the round
+as advice, in a layer of their own that you can hide. You accept, dismiss or answer each one. Your agent
+gets the accepted ones with your notes. Clients never see any of it.
+
+With an agent, ask: _"Review this round with uxlaw and post what you find."_ It looks with
+`tac_get_round_screens` and posts with `tac_post_engine_findings`. From a script:
+
+```bash
+talkandcomment rounds inspect <round> --download-screens ./screens   # the pictures and their screen ids
+# ...run your engine on them and write findings.json...
+talkandcomment engine push <round> --from 1 --engine axe-core --name "axe" --file findings.json
+```
+
+`findings.json` is a list of up to five findings, most important first, or an object with `engine_version`,
+`summary` and `findings`:
+
+```json
+[
+  {
+    "screen_id": "<from rounds inspect>",
+    "geometry": {
+      "kind": "region",
+      "x": 0.04,
+      "y": 0.37,
+      "width": 0.92,
+      "height": 0.24
+    },
+    "priority": "P1",
+    "label": "observed-live",
+    "title": "Six plans differ by one line each",
+    "task": "Pick a plan for a five-person studio",
+    "observation": "Tidy and Tidy Plus differ only in the number of accounts.",
+    "impact": "A visitor reads twelve lines before ruling anything out.",
+    "suggestion": "Show three plans.",
+    "refuted_by": "Visitors pick a plan in under a minute.",
+    "evidence": ["Six cards in one row at 1440 x 900"],
+    "source": "Hick's law"
+  }
+]
+```
+
+`geometry` is a `region` or a `pin` (`{ "kind": "pin", "point": { "x": 0.1, "y": 0.6 } }`), in fractions of
+the picture. `label` says how the engine knows: `observed-live`, `observed-fixture`, `source-derived`,
+`user-report`, `illustrative` or `agent-inference`.
+
+An engine reviews a version once. Sending the same findings again changes nothing. `--replace` posts a new
+set while nobody has decided on or answered the first; after that, capture a new version.
+
 ## MCP tools
 
-| Tool                 | What it does                                                                                       |
-| -------------------- | -------------------------------------------------------------------------------------------------- |
-| `tac_read_note`      | Reads a public voice note. No key needed                                                           |
-| `tac_list_rounds`    | Your rounds, open first                                                                            |
-| `tac_pull_round`     | Every note on a round, with transcripts and positions                                              |
-| `tac_recapture_page` | Captures the deployed fix as the next version on the same link                                     |
-| `tac_post_response`  | Tells reviewers what changed; `addressed` marks the feedback handled                               |
-| `tac_wait_review`    | Waits for new notes or approval, 45 s by default and 300 s at most; returns a `cursor` to continue |
-| `tac_capture_page`   | Opens a round on a public page                                                                     |
-| `tac_ask_human`      | Posts a question on a round                                                                        |
+| Tool                       | What it does                                                                                       |
+| -------------------------- | -------------------------------------------------------------------------------------------------- |
+| `tac_read_note`            | Reads a public voice note. No key needed                                                           |
+| `tac_list_rounds`          | Your rounds, open first                                                                            |
+| `tac_pull_round`           | Every note on a round, with transcripts and positions, and the findings you accepted               |
+| `tac_recapture_page`       | Captures the deployed fix as the next version on the same link                                     |
+| `tac_post_response`        | Tells reviewers what changed; `addressed` marks the feedback handled                               |
+| `tac_wait_review`          | Waits for new notes or approval, 45 s by default and 300 s at most; returns a `cursor` to continue |
+| `tac_capture_page`         | Opens a round on a public page                                                                     |
+| `tac_ask_human`            | Posts a question on a round                                                                        |
+| `tac_get_round_screens`    | Shows the agent a round's pictures, up to 4 and 4 MiB together, and the findings already there     |
+| `tac_post_engine_findings` | Posts a review engine's findings on the version it looked at                                       |
 
 Failures are `isError` results carrying `{ error: { code, message, exit_code } }`.
 
@@ -147,7 +200,7 @@ parse it in a program instead of handing it to a model.
 | 5    | Upstream: network, timeout, bad response, too large, capture failed, Cloudflare challenge (`challenged`) |
 | 6    | `wait` timed out with no feedback                                                                        |
 | 7    | `wait`: the capture agent is offline (`agent_offline`)                                                   |
-| 8    | Round closed, or moved to a newer version (`stale_version`)                                              |
+| 8    | Round closed, moved to a newer version (`stale_version`), or already reviewed (`engine_pass_exists`)     |
 
 `--json` prints exactly one JSON document on stdout; errors go to stderr as
 `{"ok":false,"error":{"code","message","exit_code"}}`. `wait --json` prints its result even on exit 6/7/8.
@@ -162,8 +215,10 @@ request to stderr.
 - Your key goes to `talkandcomment.com` over HTTPS. `tac.so` sees a token that lasts 10 minutes.
 - `login` stores the key in `$XDG_CONFIG_HOME/talkandcomment/credentials.json` (`~/.config` by default,
   `%APPDATA%` on Windows), mode 0600 on macOS and Linux. There, a file other users can read is refused.
-- No redirects are followed. Responses are size-capped while streaming (notes 2 MiB, rounds 1 MiB) and
-  time-boxed (15 s).
+- No redirects are followed. Responses are size-capped while streaming (notes 2 MiB, rounds 1 MiB, pictures
+  10 MiB) and time-boxed (15 s, pictures 60 s). A picture is kept only if its bytes are PNG or JPEG.
+- Saved screens can show a signed-in page. They are written for your user only (mode 0600 on macOS and
+  Linux), under names made from the round's version, the device and the screen id.
 - Note and round addresses are rebuilt from a fixed origin; only the id is taken from input.
 - Pages to capture must be public http(s) addresses: no credentials, loopback, private or link-local
   ranges, or intranet hostnames.

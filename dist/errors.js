@@ -32,6 +32,7 @@ const EXIT_BY_CODE = {
     agent_offline: EXIT.agent_offline,
     stale_version: EXIT.round_closed,
     round_closed: EXIT.round_closed,
+    engine_pass_exists: EXIT.round_closed,
     storage: EXIT.failure,
 };
 export class AgentKitError extends Error {

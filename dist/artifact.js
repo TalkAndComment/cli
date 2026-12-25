@@ -19,6 +19,12 @@ export function parseGeometry(value) {
         throw invalid();
     if (value.kind === 'pin')
         return { kind: 'pin', point: unitPoint(value.point) };
+    if (value.kind === 'region') {
+        const { x, y, width, height } = value;
+        if (!isUnit(x) || !isUnit(y) || !isUnit(width) || !isUnit(height) || x === 1 || y === 1 || !width || !height || x + width > 1 + 1e-9 || y + height > 1 + 1e-9)
+            throw invalid();
+        return { kind: 'region', x, y, width: Math.min(width, 1 - x), height: Math.min(height, 1 - y) };
+    }
     if (value.kind !== 'drawing' || !Array.isArray(value.points) || value.points.length < 2 || value.points.length > 10_000)
         throw invalid();
     let left = 1, top = 1, right = 0, bottom = 0;
@@ -31,7 +37,7 @@ export function parseGeometry(value) {
     }
     return { kind: 'drawing', box: { x: left, y: top, w: right - left, h: bottom - top } };
 }
-function viewport(value) {
+export function parseViewport(value) {
     if (!isRecord(value))
         return null;
     const { w, h, dpr } = value;
@@ -46,7 +52,7 @@ export function parseContext(input, roundId, screenId, ms) {
         !ROUND_ID.test(screenId) || input.round_id !== roundId || typeof input.revision_id !== 'string' ||
         !ROUND_ID.test(input.revision_id) || (input.source !== 'operator' && input.source !== 'agent' && input.source !== 'public'))
         throw invalid();
-    const view = viewport(input.viewport);
+    const view = parseViewport(input.viewport);
     if (!view || !Array.isArray(input.transcript_segments) || input.transcript_segments.length > 64)
         throw invalid();
     let end = 0, chars = 0;
@@ -79,5 +85,6 @@ export function parseContext(input, roundId, screenId, ms) {
     else if (input.pointer_events !== null || cues.length)
         throw invalid();
     return { trust: 'untrusted', round_id: roundId, revision_id: input.revision_id, screen_id: screenId,
-        source: input.source, viewport: view, pointer_events: pointer, transcript_segments: cues };
+        source: input.source, viewport: view, pointer_events: pointer, transcript_segments: cues,
+        ...(typeof input.finding_id === 'string' && ROUND_ID.test(input.finding_id) ? { finding_id: input.finding_id } : {}) };
 }

@@ -1,6 +1,6 @@
 {
   "name": "@talkandcomment/cli",
-  "version": "4.10.2",
+  "version": "4.11.0",
   "description": "Read public Talk & Comment voice notes from a terminal or an MCP client, and work through client feedback from tac.so review rounds (Pro, private alpha)",
   "license": "MIT",
   "keywords": [
