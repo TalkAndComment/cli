@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Request tac.so alpha seat or account support
+    url: mailto:support@talkandcomment.com?subject=tac.so%20alpha%20seat
+    about: Questions about Talk & Comment Pro, private alpha access, or billing
+  - name: Report a security issue privately
+    url: mailto:support@talkandcomment.com?subject=Security%20report%20(@talkandcomment/cli)
+    about: Please do not open public issues for security vulnerabilities

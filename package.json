@@ -1,0 +1,48 @@
+{
+  "name": "@talkandcomment/cli",
+  "version": "4.10.2",
+  "description": "Read public Talk & Comment voice notes from a terminal or an MCP client, and work through client feedback from tac.so review rounds (Pro, private alpha)",
+  "license": "MIT",
+  "keywords": [
+    "talk-and-comment",
+    "voice-notes",
+    "transcript",
+    "website-feedback",
+    "design-review",
+    "cli",
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "coding-agent",
+    "claude-code",
+    "codex",
+    "cursor"
+  ],
+  "type": "module",
+  "bin": {
+    "talkandcomment": "dist/index.js"
+  },
+  "engines": {
+    "node": ">=20.3"
+  },
+  "exports": {
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist/**/*.js",
+    "LICENSE",
+    "README.md"
+  ],
+  "homepage": "https://talkandcomment.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TalkAndComment/cli.git"
+  },
+  "bugs": {
+    "url": "https://github.com/TalkAndComment/cli/issues",
+    "email": "support@talkandcomment.com"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
