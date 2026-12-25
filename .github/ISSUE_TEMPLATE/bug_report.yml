@@ -13,19 +13,19 @@ body:
     id: cli_version
     attributes:
       label: CLI version
-      placeholder: "4.10.2"
+      placeholder: '4.10.2'
     validations:
       required: true
   - type: input
     id: env
     attributes:
       label: Node.js version & OS
-      placeholder: "Node 22.14.0 on macOS 15"
+      placeholder: 'Node 22.14.0 on macOS 15'
     validations:
       required: true
   - type: textarea
     id: doctor
     attributes:
       label: Output of `talkandcomment doctor` (optional)
-      description: `talkandcomment doctor` never prints your API key.
+      description: '`talkandcomment doctor` never prints your API key.'
       render: shell
