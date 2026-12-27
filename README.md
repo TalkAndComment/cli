@@ -109,6 +109,70 @@ Name the version you worked from with `--from`. If the round has moved on, the c
 `stale_version` and posts nothing. A reply defaults to `--status addressed`; use `needs_info` or
 `declined` when that is the truth. Only a person can approve a round.
 
+## Let your agent show its work
+
+After your agent builds or changes something you can see, it can walk you through it. It puts numbered
+stops on its own screenshots, each with a sentence or two. You open the link, play the stops, and answer
+by voice on the spot. Your answers go back to the agent when you press Send.
+
+Ask: _"Build the new checkout, then publish a walkthrough of it and wait for my answers."_ It uses
+`tac_publish_walkthrough` and `tac_wait_review`. From a shell:
+
+```bash
+talkandcomment walkthrough create --title "New checkout" --image checkout.png --image receipt.png --stops stops.json
+talkandcomment wait <round>                   # your answers, each with the stop it is about
+```
+
+`stops.json` is a list of 1 to 20 stops, in the order they play. Short JSON can also follow `--stops` directly:
+
+```json
+[
+  {
+    "screen": 1,
+    "geometry": { "kind": "pin", "point": { "x": 0.42, "y": 0.18 } },
+    "text": "The total now updates as you type."
+  },
+  {
+    "screen": 2,
+    "geometry": {
+      "kind": "region",
+      "x": 0.1,
+      "y": 0.6,
+      "width": 0.8,
+      "height": 0.2
+    },
+    "text": "The receipt has a print button."
+  }
+]
+```
+
+`screen` is the picture's number, 1 when left out. Positions are fractions of the picture. If the agent
+recorded the sentence, `audio` is the path of that recording and `audio_ms` its length.
+
+| What               | Limit                                          |
+| ------------------ | ---------------------------------------------- |
+| Stops              | 1 to 20, up to 1000 characters each            |
+| Pictures           | 1 to 4, PNG or baseline JPEG, 10 MiB each      |
+| Recordings         | one per stop, MP4 or WebM, 2 MiB and 60 s each |
+| All files together | 16 MiB                                         |
+| Name of a picture  | 40 characters (`tac_publish_walkthrough` only) |
+| The `--stops` file | 256 KiB                                        |
+
+To show a public page instead of a file, use `--url`. Picture 1 is then the desktop, 2 the phone:
+
+```bash
+talkandcomment walkthrough create --url https://preview.example.com   # opens the round
+talkandcomment rounds inspect <round> --download-screens ./screens    # see where the stops belong
+talkandcomment walkthrough create --round <round> --stops stops.json
+```
+
+With `--url` and `--stops` in one command, it waits for the pictures, 180 seconds unless `--timeout` says
+otherwise (600 at most). If they are late, it exits with 6 and prints the command that finishes the job.
+
+Only you can open the link until you share it, and an agent cannot share it. If you do, your agent is told
+to act on your notes only, and to report what your guests say to you first. Stops stay as they are once they are
+published: to change them, publish another walkthrough.
+
 ## Let a review engine look first
 
 A review engine is any program or agent skill that looks at the pictures of a round and says what it
@@ -171,6 +235,7 @@ set while nobody has decided on or answered the first; after that, capture a new
 | `tac_post_response`        | Tells reviewers what changed; `addressed` marks the feedback handled                               |
 | `tac_wait_review`          | Waits for new notes or approval, 45 s by default and 300 s at most; returns a `cursor` to continue |
 | `tac_capture_page`         | Opens a round on a public page                                                                     |
+| `tac_publish_walkthrough`  | Shows you the agent's work: numbered stops on its own screenshots or a captured page               |
 | `tac_ask_human`            | Posts a question on a round                                                                        |
 | `tac_get_round_screens`    | Shows the agent a round's pictures, up to 4 and 4 MiB together, and the findings already there     |
 | `tac_post_engine_findings` | Posts a review engine's findings on the version it looked at                                       |
@@ -198,12 +263,21 @@ parse it in a program instead of handing it to a model.
 | 3    | Auth: missing/invalid key, key rejected, account not eligible, note not shared                           |
 | 4    | Unsafe URL refused before any request                                                                    |
 | 5    | Upstream: network, timeout, bad response, too large, capture failed, Cloudflare challenge (`challenged`) |
-| 6    | `wait` timed out with no feedback                                                                        |
+| 6    | `wait` timed out with no feedback, or `walkthrough create` before the pictures of `--url` were there     |
 | 7    | `wait`: the capture agent is offline (`agent_offline`)                                                   |
 | 8    | Round closed, moved to a newer version (`stale_version`), or already reviewed (`engine_pass_exists`)     |
 
 `--json` prints exactly one JSON document on stdout; errors go to stderr as
 `{"ok":false,"error":{"code","message","exit_code"}}`. `wait --json` prints its result even on exit 6/7/8.
+
+`reviewer` in `submissions` is `null` on your own notes, as the round's owner. Any name there is a guest's,
+typed by the guest. Text output heads your notes `Owner` and theirs `Guest "<name>"`.
+
+`walkthrough create --json` prints `{ status, round_id, version, mode, url, screens, stops }`. `status` is
+`published`, or `capturing` with the command to run `next`.
+
+A note that answers a stop carries `reply_to_stop_id`, `stop_index` (the number you see), `stop_text_excerpt`
+and `stop_t_ms`, how far into the stop you were. `round.origin` is `agent_walkthrough` on such a round.
 
 `TAC_API_KEY` is your personal agent key: `tac_pk_` and 43 more characters. It is never accepted as an
 argument and never printed. `TAC_DEBUG=1`, or `--debug`, logs the method, address and status of each
@@ -216,7 +290,9 @@ request to stderr.
 - `login` stores the key in `$XDG_CONFIG_HOME/talkandcomment/credentials.json` (`~/.config` by default,
   `%APPDATA%` on Windows), mode 0600 on macOS and Linux. There, a file other users can read is refused.
 - No redirects are followed. Responses are size-capped while streaming (notes 2 MiB, rounds 1 MiB, pictures
-  10 MiB) and time-boxed (15 s, pictures 60 s). A picture is kept only if its bytes are PNG or JPEG.
+  10 MiB) and time-boxed (15 s, pictures and uploads 60 s). A picture is kept only if its bytes are PNG or JPEG.
+- A picture or recording for a walkthrough must be a regular file on this computer: a link in its place, folders, pipes and addresses are
+  refused before anything is read. Its first bytes decide what it is, and its file name and path are not sent.
 - Saved screens can show a signed-in page. They are written for your user only (mode 0600 on macOS and
   Linux), under names made from the round's version, the device and the screen id.
 - Note and round addresses are rebuilt from a fixed origin; only the id is taken from input.

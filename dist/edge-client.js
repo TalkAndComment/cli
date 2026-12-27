@@ -2,13 +2,16 @@ import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseContext, parseGeometry, parseViewport } from './artifact.js';
 import { parseFinding, parsePass } from './engine.js';
-import { AgentKitError } from './errors.js';
+import { AgentKitError, asAgentKitError } from './errors.js';
 import { boundedBytes, boundedRequest, isRecord, parseJsonBody } from './http.js';
 import { assertRoundId, checkCaptureTarget, resolveBaseUrl, resolveEdgeUrl, ROUND_ID } from './url-policy.js';
+import { imageType, WALKTHROUGH_LIMITS } from './walkthrough.js';
 export const EDGE_PATHS = {
     exchange: '/api/v3/auth/edge_token',
     rounds: '/api/agent/rounds',
     round: (id) => `/api/agent/rounds/${id}`,
+    upload: '/api/agent/rounds/upload',
+    stops: (id) => `/api/agent/rounds/${id}/stops`,
     asset: (id, asset) => `/api/agent/rounds/${id}/assets/${asset}`,
     enginePasses: (id, replace) => `/api/agent/rounds/${id}/engine-passes${replace ? '?replace=true' : ''}`,
     versions: (id) => `/api/agent/rounds/${id}/versions`,
@@ -23,6 +26,7 @@ const MAX_EDGE_BYTES = 1024 * 1024;
 export const MAX_SCREEN_BYTES = 10 * 1024 * 1024;
 const SCREEN_TIMEOUT_MS = 60_000;
 const TOKEN_SKEW_MS = 30_000;
+const CAPTURE_POLL_MS = 3_000;
 const PULL_MAX_PAGES = 20;
 export const LIMITS = { prompt: 4000, summary: 20_000, title: 200, choices: 10, choice: 200 };
 const bad = (what) => new AgentKitError('bad_response', `tac.so answered with an unexpected ${what}.`);
@@ -53,6 +57,8 @@ function revision(value) {
     }
     return { expected_version: value };
 }
+const parseMode = (value) => (value === 'feedback' || value === 'walkthrough' ? { mode: value } : {});
+const parseOrigin = (value) => (value === 'agent_walkthrough' ? { origin: value } : {});
 function parseRound(value) {
     if (!isRecord(value))
         throw bad('round');
@@ -72,7 +78,7 @@ function parseRound(value) {
         throw bad('round id');
     if (value.url !== roundUrl(id))
         throw bad('round url');
-    const round = { id, url: roundUrl(id), state, snapshot };
+    const round = { id, url: roundUrl(id), state, snapshot, ...parseMode(value.mode), ...parseOrigin(value.origin) };
     if (value.title !== undefined) {
         round.title = oneLine(optionalStr(value.title, LIMITS.title));
     }
@@ -88,6 +94,24 @@ function parseRound(value) {
     }
     return round;
 }
+const isStopIndex = (value) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= 200;
+function parseReply(note) {
+    const { reply_to_stop_id, stop_index, stop_text_excerpt, stop_t_ms } = note;
+    if (typeof reply_to_stop_id !== 'string' || !ROUND_ID.test(reply_to_stop_id) || !isStopIndex(stop_index))
+        return {};
+    return {
+        reply_to_stop_id, stop_index,
+        ...(typeof stop_text_excerpt === 'string' ? { stop_text_excerpt: stop_text_excerpt.slice(0, 200) } : {}),
+        ...(stop_t_ms === null || (typeof stop_t_ms === 'number' && Number.isSafeInteger(stop_t_ms) && stop_t_ms >= 0 && stop_t_ms <= 180_000) ? { stop_t_ms } : {}),
+    };
+}
+function parseReviewer(name) {
+    if (name === null)
+        return null;
+    if (typeof name !== 'string')
+        throw bad('reviewer');
+    return name.slice(0, 200);
+}
 function parseSubmission(value, roundId) {
     if (!isRecord(value) || !Array.isArray(value.notes) || value.notes.length > 200)
         throw bad('submission');
@@ -96,7 +120,7 @@ function parseSubmission(value, roundId) {
         seq: safeInt(value.seq, 'submission seq'),
         version: safeInt(value.version, 'submission version'),
         created_at: str(value.created_at, 'submission time', 64),
-        reviewer: optionalStr(value.name, 200),
+        reviewer: parseReviewer(value.name),
         notes: value.notes.map(note => {
             if (!isRecord(note))
                 throw bad('note');
@@ -114,6 +138,7 @@ function parseSubmission(value, roundId) {
                 ...(context ? { context } : {}),
                 geometry: parseGeometry(note.geometry),
                 voice_ms: voice,
+                ...parseReply(note),
             };
         }),
     };
@@ -138,25 +163,64 @@ function parseFeedback(value) {
         writes_closed: value.writes_closed === true,
     };
 }
+function parseScreen(asset) {
+    const viewport = isRecord(asset) ? parseViewport(asset.viewport) : null;
+    if (!isRecord(asset) || typeof asset.id !== 'string' || !ROUND_ID.test(asset.id) || typeof asset.revision_id !== 'string' || !ROUND_ID.test(asset.revision_id) ||
+        (asset.device !== 'desktop' && asset.device !== 'phone') || !viewport)
+        throw bad('screen');
+    return { id: asset.id, device: asset.device, viewport, revision_id: asset.revision_id };
+}
+function parseStopRef(value) {
+    if (!isRecord(value) || typeof value.id !== 'string' || !ROUND_ID.test(value.id) || !isStopIndex(value.index) ||
+        typeof value.screen_id !== 'string' || !ROUND_ID.test(value.screen_id))
+        throw bad('stop');
+    return { id: value.id, index: value.index, screen_id: value.screen_id };
+}
+function parseStop(value) {
+    const ref = parseStopRef(value), { geometry: spot, text, replies } = value;
+    const geometry = parseGeometry(spot);
+    if (!geometry)
+        throw bad('stop place');
+    return { ...ref, geometry, text: str(text, 'stop text', 6 * WALKTHROUGH_LIMITS.text), replies: safeInt(replies, 'reply count') };
+}
 function parseDetail(value) {
     if (!isRecord(value) || !Array.isArray(value.assets) || value.assets.length > 20 || !Array.isArray(value.engine_passes) || value.engine_passes.length > 20)
         throw bad('round detail');
+    const { stops } = value;
+    if (stops !== undefined && (!Array.isArray(stops) || stops.length > 200))
+        throw bad('stops');
     return {
         trust: 'untrusted',
         round: parseRound(value.round),
-        screens: value.assets.map(asset => {
-            const viewport = isRecord(asset) ? parseViewport(asset.viewport) : null;
-            if (!isRecord(asset) || typeof asset.id !== 'string' || !ROUND_ID.test(asset.id) || typeof asset.revision_id !== 'string' || !ROUND_ID.test(asset.revision_id) ||
-                (asset.device !== 'desktop' && asset.device !== 'phone') || !viewport)
-                throw bad('screen');
-            return { id: asset.id, device: asset.device, viewport, revision_id: asset.revision_id };
+        screens: value.assets.map((asset) => {
+            const screen = parseScreen(asset);
+            const name = isRecord(asset) ? oneLine(optionalStr(asset.name, WALKTHROUGH_LIMITS.name)) : null;
+            return { ...screen, ...(name ? { name } : {}) };
         }),
         engine_passes: value.engine_passes.map(parsePass),
+        ...(stops ? { stops: stops.map(parseStop) } : {}),
     };
 }
-function imageType(bytes) {
-    const starts = (...magic) => magic.every((byte, i) => bytes[i] === byte);
-    return starts(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a) ? 'image/png' : starts(0xff, 0xd8, 0xff) ? 'image/jpeg' : null;
+function parsePublished(value, sent) {
+    if (!isRecord(value) || value.mode !== 'walkthrough' || !Array.isArray(value.screens) || !Array.isArray(value.stops))
+        throw bad('walkthrough');
+    const { id } = parseRound(value.round), version = safeInt(value.version, 'walkthrough version');
+    if (value.round_id !== id || value.url !== roundUrl(id) || version < 1 || (sent.roundId ?? id) !== id || (sent.version ?? version) !== version)
+        throw bad('walkthrough');
+    if (value.stops.length !== sent.stops || !value.screens.length || value.screens.length > WALKTHROUGH_LIMITS.pictures || value.screens.length !== (sent.screens ?? value.screens.length))
+        throw bad('number of stops or pictures');
+    const screens = value.screens.map(parseScreen), stops = value.stops.map(parseStopRef);
+    if (stops.some((stop, i) => stop.index !== i + 1 || !screens.some(screen => screen.id === stop.screen_id)))
+        throw bad('stop');
+    return { round_id: id, version, mode: 'walkthrough', url: roundUrl(id), screens, stops };
+}
+const recordingFiles = (recordings) => recordings.map(({ stop, mime, bytes }) => ({ field: `audio-${stop}`, mime, bytes }));
+function walkthroughForm(json, files) {
+    const form = new FormData();
+    form.append('walkthrough', json);
+    for (const { field, mime, bytes } of files)
+        form.append(field, new Blob([bytes], { type: mime }), `${field}.${mime.slice(mime.indexOf('/') + 1)}`);
+    return form;
 }
 const epochIso = (value) => typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value < 1e11 ? new Date(value * 1000).toISOString() : null;
 const positiveInt = (value) => (typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : null);
@@ -174,6 +238,8 @@ function parseSummary(value) {
         url: roundUrl(id),
         page_url: str(value.url, 'page url'),
         title: oneLine(optionalStr(value.title, 4096)),
+        ...parseMode(value.mode),
+        ...parseOrigin(value.origin),
         status,
         version: positiveInt(value.version),
         approved_version: positiveInt(value.approved_version),
@@ -220,6 +286,16 @@ async function defaultSleep(ms, signal) {
         throw new AgentKitError('timeout', 'The wait was cancelled.');
     }
 }
+const REFUSALS = {
+    stops_exist: ['round_closed', 'This walkthrough already has other stops, and they stay as they are. Publish a new walkthrough.'],
+    walkthrough_published: ['round_closed', 'The stops of a walkthrough belong to its pictures, so there is no new version of it. Publish a new walkthrough.'],
+    capture_pending: ['round_closed', 'The pictures are not there yet. Send the stops again in a minute.'],
+    not_agent_walkthrough: ['round_closed', 'Stops go only on a walkthrough that an agent opened. Publish a new walkthrough.'],
+    round_has_notes: ['round_closed', 'Someone already left a note on this walkthrough, so it takes no stops. Publish a new walkthrough.'],
+    invalid_image: ['usage', 'tac.so could not read a picture. Send PNG or baseline JPEG files; progressive JPEG does not work.'],
+    invalid_stop: ['usage', 'tac.so refused a stop. Check its picture, place, text and recording.'],
+    unknown_screen: ['usage', 'The round has no such picture. talkandcomment rounds inspect lists the ones it has.'],
+};
 const cancelled = () => new AgentKitError('timeout', 'The request was cancelled.');
 function eitherSignal(a, b) {
     return a && b ? AbortSignal.any([a, b]) : (a ?? b);
@@ -295,16 +371,17 @@ export class EdgeClient {
         return result.status === 401 ? send(await token(true)) : result;
     }
     async edge(method, path, payload, signal, headers = {}) {
+        const form = payload instanceof FormData;
         const result = await this.signed(token => boundedRequest(`${this.edgeUrl}${path}`, {
             method,
             headers: {
                 Authorization: `Bearer ${token}`,
                 Accept: 'application/json',
-                ...(payload === undefined ? {} : { 'Content-Type': 'application/json' }),
+                ...(payload === undefined || form ? {} : { 'Content-Type': 'application/json' }),
                 ...headers,
             },
-            ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
-        }, this.http(MAX_EDGE_BYTES, signal)), signal);
+            ...(payload === undefined ? {} : { body: form ? payload : JSON.stringify(payload) }),
+        }, { ...this.http(MAX_EDGE_BYTES, signal), ...(form ? { timeoutMs: this.options.timeoutMs ?? SCREEN_TIMEOUT_MS } : {}) }), signal);
         if (result.status >= 200 && result.status < 300)
             return result;
         throw this.edgeError(result);
@@ -335,6 +412,10 @@ export class EdgeClient {
         }
         if (s === 400 && code === 'invalid_finding') {
             return new AgentKitError('usage', 'tac.so refused these findings (invalid_finding). Shorten them, and leave out addresses, links and keys: agents read each one as [redacted], which counts towards the size.', s);
+        }
+        if ((s === 400 || s === 409 || s === 422) && Object.hasOwn(REFUSALS, code)) {
+            const [kind, message] = REFUSALS[code];
+            return new AgentKitError(kind, `${message}${suffix}`, s);
         }
         if (s === 409 || s === 410)
             return new AgentKitError('round_closed', `The round no longer accepts this action${suffix}.`, s);
@@ -387,11 +468,64 @@ export class EdgeClient {
             throw bad('engine pass');
         return { pass_id: id, version, engine_id, findings: findings.map(({ id, ref, rank }) => ({ id, ref, rank })), replayed: result.status === 200 };
     }
-    async capture(pageUrl, title, signal) {
+    async capture(pageUrl, title, signal, { walkthrough = false } = {}) {
         const url = checkCaptureTarget(pageUrl, this.options.allowLocal);
-        const body = { url, ...(title === undefined ? {} : { title: boundedText(title, LIMITS.title, 'The title') }) };
+        const body = { url, ...(title === undefined ? {} : { title: boundedText(title, LIMITS.title, 'The title') }), ...(walkthrough ? { walkthrough } : {}) };
         const value = this.json(await this.edge('POST', EDGE_PATHS.rounds, body, signal));
-        return parseRound(isRecord(value) ? value.round : undefined);
+        const round = parseRound(isRecord(value) ? value.round : undefined);
+        if (walkthrough && round.origin !== 'agent_walkthrough')
+            throw bad('kind of round');
+        return round;
+    }
+    async publish(path, payload, sent, signal, headers) {
+        try {
+            return parsePublished(this.json(await this.edge('POST', path, payload, signal, headers)), sent);
+        }
+        catch (error) {
+            if (!(error instanceof AgentKitError) || error.status !== 413)
+                throw error;
+            const { pictureBytes, recordingBytes, totalBytes } = WALKTHROUGH_LIMITS, mib = (bytes) => `${bytes / 1024 / 1024} MiB`;
+            throw new AgentKitError('too_large', `The walkthrough is too large for tac.so. A picture can have ${mib(pictureBytes)}, a recording ${mib(recordingBytes)}, and all of them ${mib(totalBytes)} together. A picture with very many pixels, like a long page, is refused too.`, 413);
+        }
+    }
+    async publishWalkthrough({ title, url, screens, stops, recordings = [] }, signal) {
+        const json = JSON.stringify({
+            ...(title === undefined ? {} : { title: boundedText(title, LIMITS.title, 'The title') }), ...(url === undefined ? {} : { url: checkCaptureTarget(url) }),
+            screens: screens.map(({ name, device }) => ({ name, device })), stops,
+        });
+        const files = [...screens.map(({ mime, bytes }, i) => ({ field: `screen-${i + 1}`, mime, bytes })), ...recordingFiles(recordings)], hash = createHash('sha256').update(json);
+        for (const { field, mime, bytes } of files)
+            hash.update(`\n${field} ${mime} ${bytes.length}\n`).update(bytes);
+        return this.publish(EDGE_PATHS.upload, walkthroughForm(json, files), { stops: stops.length, screens: screens.length }, signal, { 'Idempotency-Key': `tac-${hash.digest('hex')}` });
+    }
+    async addStops(roundId, version, stops, recordings = [], signal) {
+        assertRoundId(roundId);
+        const body = { expected_version: version, stops };
+        return this.publish(EDGE_PATHS.stops(roundId), recordings.length ? walkthroughForm(JSON.stringify(body), recordingFiles(recordings)) : body, { stops: stops.length, roundId, version }, signal);
+    }
+    async captureWalkthrough(pageUrl, { title, stops, recordings, timeoutMs, signal }) {
+        const deadline = this.now() + timeoutMs;
+        const either = eitherSignal(this.options.signal, signal);
+        const round = await this.capture(pageUrl, title, signal, { walkthrough: true });
+        try {
+            for (;;) {
+                const { round: { version = 1, snapshot }, screens } = await this.roundDetail(round.id, signal);
+                if (snapshot?.state === 'failed')
+                    throw new AgentKitError('capture_failed', `The page capture failed${snapshot.failure ? ` (${snapshot.failure})` : ''}.`);
+                if (screens.length && (!snapshot || snapshot.state === 'complete'))
+                    return { round, published: await this.addStops(round.id, version, stops, recordings, signal) };
+                const remaining = deadline - this.now();
+                if (remaining <= 0)
+                    return { round };
+                await this.sleep(Math.min(CAPTURE_POLL_MS, remaining), either);
+                if (either?.aborted)
+                    throw cancelled();
+            }
+        }
+        catch (error) {
+            const { code, message, status } = asAgentKitError(error);
+            throw new AgentKitError(code, `${message} The round: ${round.url}`, status);
+        }
     }
     async recapture(roundId, from, signal) {
         assertRoundId(roundId);
@@ -437,7 +571,7 @@ export class EdgeClient {
         let cursor = options.after ?? 0;
         const signal = eitherSignal(this.options.signal, options.signal);
         for (let polls = 1;; polls++) {
-            const page = await this.feedback(roundId, cursor, options.signal);
+            const page = await this.pull(roundId, cursor, options.signal);
             cursor = page.cursor;
             const status = page.submissions.length ? 'feedback'
                 : page.round.state === 'approved' ? 'approved'
@@ -445,6 +579,8 @@ export class EdgeClient {
                         : page.writes_closed ? 'closed'
                             : null;
             const remaining = deadline - this.now();
+            if (page.has_more && !page.submissions.length && remaining > 0)
+                continue;
             if (status || remaining <= 0)
                 return { ...page, status: status ?? 'timeout', polls };
             await this.sleep(Math.min(options.intervalMs, remaining), signal);

@@ -10,7 +10,7 @@ export const ENGINE_LIMITS = { bytes: 64 * 1024, findings: 5, evidence: 10, line
 const ENGINE_ID = /^[a-z0-9][a-z0-9-]{1,31}$/;
 const REF = /^[A-Z]{1,2}[1-5]$/;
 const usage = (message) => new AgentKitError('usage', message);
-function text(value, what, max, required = true) {
+export function text(value, what, max, required = true) {
     if (typeof value !== 'string' || value.trim().length > max || (required && !value.trim()))
         throw usage(`${what} needs ${required ? 1 : 0}-${max} characters.`);
     return value.trim();
@@ -84,6 +84,8 @@ export function readEnginePass(input, { from, engine, name }) {
 const words = (description, maxLength = ENGINE_LIMITS.line) => ({ type: 'string', description, minLength: 1, maxLength });
 const fraction = { type: 'number', minimum: 0, maximum: 1 };
 const point = { type: 'object', properties: { x: fraction, y: fraction }, required: ['x', 'y'], additionalProperties: false };
+export const REGION_INPUT = { type: 'object', properties: { kind: { const: 'region' }, x: fraction, y: fraction, width: fraction, height: fraction }, required: ['kind', 'x', 'y', 'width', 'height'], additionalProperties: false };
+export const PIN_INPUT = { type: 'object', properties: { kind: { const: 'pin' }, point }, required: ['kind', 'point'], additionalProperties: false };
 export const FINDINGS_INPUT = {
     type: 'array', minItems: 1, maxItems: ENGINE_LIMITS.findings, description: 'Most important first. Leave the rest out.',
     items: {
@@ -95,8 +97,8 @@ export const FINDINGS_INPUT = {
             geometry: {
                 description: 'Where on the screen, as fractions of its width and height from the top left.',
                 oneOf: [
-                    { type: 'object', properties: { kind: { const: 'region' }, x: fraction, y: fraction, width: fraction, height: fraction }, required: ['kind', 'x', 'y', 'width', 'height'], additionalProperties: false },
-                    { type: 'object', properties: { kind: { const: 'pin' }, point }, required: ['kind', 'point'], additionalProperties: false },
+                    REGION_INPUT,
+                    PIN_INPUT,
                     { type: 'object', properties: { kind: { const: 'drawing' }, points: { type: 'array', items: point, minItems: 2, maxItems: ENGINE_LIMITS.points } }, required: ['kind', 'points'], additionalProperties: false },
                 ],
             },
