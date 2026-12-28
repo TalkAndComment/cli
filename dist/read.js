@@ -44,11 +44,21 @@ export function parseNoteMarkdown(markdown) {
     const flush = () => {
         if (key === null)
             return;
-        while (lines.length && lines[lines.length - 1] === '')
-            lines.pop();
-        while (lines.length && lines[0] === '')
-            lines.shift();
-        const value = lines.map(line => (line.startsWith('    ') ? line.slice(4) : line)).join('\n');
+        let start = 0;
+        let end = lines.length;
+        while (end > start && lines[end - 1] === '')
+            end--;
+        while (start < end && lines[start] === '')
+            start++;
+        let value = '';
+        if (start < end) {
+            const stripped = new Array(end - start);
+            for (let i = start; i < end; i++) {
+                const line = lines[i];
+                stripped[i - start] = line.startsWith('    ') ? line.slice(4) : line;
+            }
+            value = stripped.join('\n');
+        }
         if (value === '')
             fields[key] = null;
         else if (key === 'duration_seconds')

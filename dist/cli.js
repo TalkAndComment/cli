@@ -7,6 +7,7 @@ import { EdgeClient, LIMITS, PERSONAL_KEY } from './edge-client.js';
 import { ENGINE_LIMITS, ENGINE_SCHEMA, readEnginePass } from './engine.js';
 import { AgentKitError, asAgentKitError, EXIT } from './errors.js';
 import { serveMcp } from './mcp/server.js';
+import { joinQueue, QUEUE_AGENTS, queueAgent, runningAgent, ticketText } from './queue.js';
 import { readNote } from './read.js';
 import { redact } from './redact.js';
 import { launchFor, MCP_CLIENTS, setupText } from './setup.js';
@@ -20,7 +21,7 @@ const GLOBAL_FLAGS = ['json', 'allow-local', 'help', 'version', 'debug'];
 const BOOLEAN_FLAGS = { json: true, 'allow-local': true, help: true, version: true, debug: true, replace: true };
 const VALUE_FLAGS = {
     format: true, title: true, prompt: true, choice: true, timeout: true, interval: true, after: true, summary: true, status: true, from: true,
-    'download-screens': true, engine: true, name: true, file: true, image: true, url: true, round: true, stops: true,
+    'download-screens': true, engine: true, name: true, file: true, image: true, url: true, round: true, stops: true, email: true, agent: true, site: true, ref: true, handle: true,
 };
 const COMMAND_FLAGS = {
     read: ['format'],
@@ -35,6 +36,7 @@ const COMMAND_FLAGS = {
     'rounds reply': ['summary', 'status', 'from'],
     'engine push': ['from', 'engine', 'name', 'file', 'replace'],
     'walkthrough create': ['title', 'image', 'url', 'round', 'stops', 'timeout'],
+    'queue join': ['email', 'agent', 'site', 'ref', 'handle'],
     login: [],
     logout: [],
     whoami: [],
@@ -49,6 +51,7 @@ Usage: talkandcomment <command> [options]
 
 No key needed:
   read <url-or-uid>              Read a public voice note (talkandcomment.com/p/<id> or tac.im/p/<id>)
+  queue join                     Take a place in line for the tac.so alpha; the proof skips up to half of it
   setup <client>                 Print the MCP setup for ${MCP_CLIENTS.join(', ')}
   mcp                            Serve everything here as MCP tools over stdio
 
@@ -167,6 +170,22 @@ Example:
 
 Posts what changed. Status defaults to addressed. Pass --from with the version you worked from once
 the round is past version 1. Only a person can approve a round.`,
+    queue: `Usage: talkandcomment queue join --email <email>
+
+See talkandcomment queue join --help.`,
+    'queue join': `Usage: talkandcomment queue join --email <email> [--agent ${QUEUE_AGENTS.join('|')}] [--handle <name>] [--site <url>] [--ref <code>] [--json]
+
+Takes a place in line for a seat in the tac.so alpha. No key and no account. It fetches a question about a sample
+round from tac.so, answers it, and prints the ticket. That proof skips up to half the line.
+
+  --email <email>   Where a seat is offered. Never shown on the ticket. Asked for when left out at a terminal.
+                    An agent asks the person it works for, and never guesses it
+  --agent <agent>   The coding agent you use. Found by itself inside Claude Code, Cursor, Codex, Antigravity and OMP
+  --handle <name>   A public name for the ticket, like @sam
+  --site <url>      A site you are building. Only its host is sent
+  --ref <code>      The code of the ticket or invite you came with. A ticket moves you up about 5 places
+
+The same email always gets the same ticket, so running it again shows where you are.`,
     login: `Usage: talkandcomment login
 
 Asks for your tac_pk_ key without echoing it, checks it with talkandcomment.com, then saves it in a
@@ -225,7 +244,7 @@ function parseArgs(argv) {
         }
     }
     const [first = '', ...rest] = positionals;
-    const command = (first === 'rounds' || first === 'engine' || first === 'walkthrough') && rest.length ? `${first} ${rest.shift()}` : first;
+    const command = (first === 'rounds' || first === 'engine' || first === 'walkthrough' || first === 'queue') && rest.length ? `${first} ${rest.shift()}` : first;
     return { command, positionals: rest, flags };
 }
 function one(parsed, name) {
@@ -443,6 +462,8 @@ export async function runCli(argv, io) {
             throw new AgentKitError('usage', 'engine needs a command: push.');
         if (parsed.command === 'walkthrough')
             throw new AgentKitError('usage', 'walkthrough needs a command: create.');
+        if (parsed.command === 'queue')
+            throw new AgentKitError('usage', 'queue needs a command: join.');
         const allowed = Object.hasOwn(COMMAND_FLAGS, parsed.command) ? COMMAND_FLAGS[parsed.command] : undefined;
         if (!allowed)
             throw new AgentKitError('usage', `Unknown command "${parsed.command.slice(0, 40)}". Run talkandcomment --help.`);
@@ -525,8 +546,29 @@ export async function runCli(argv, io) {
                 const edge = await client();
                 const detail = await edge.roundDetail(roundId);
                 const files = new Map();
-                for (const { id, device } of dir === undefined ? [] : detail.screens) {
-                    const { mime, bytes } = await edge.downloadAsset(roundId, id);
+                const screens = dir === undefined ? [] : detail.screens;
+                const downloaded = new Array(screens.length);
+                if (screens.length) {
+                    const concurrency = Math.min(5, screens.length);
+                    let nextIndex = 0;
+                    let failed = false;
+                    const worker = async () => {
+                        while (!failed && nextIndex < screens.length) {
+                            const index = nextIndex++;
+                            const { id, device } = screens[index];
+                            try {
+                                const { mime, bytes } = await edge.downloadAsset(roundId, id);
+                                downloaded[index] = { id, device, mime, bytes };
+                            }
+                            catch (error) {
+                                failed = true;
+                                throw error;
+                            }
+                        }
+                    };
+                    await Promise.all(Array.from({ length: concurrency }, worker));
+                }
+                for (const { id, device, mime, bytes } of downloaded) {
                     const file = path.join(path.resolve(dir), `v${detail.round.version ?? 1}-${device}-${id}.${mime === 'image/png' ? 'png' : 'jpg'}`);
                     try {
                         await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -563,6 +605,18 @@ export async function runCli(argv, io) {
                 const result = await sendWalkthrough(await client(), plan, { timeoutMs });
                 print(result.status === 'published' ? result : { ...result, next: stopsCommand(result.round_id, stops) }, walkthroughText(result, stops));
                 return result.status === 'capturing' && stops !== undefined ? EXIT.wait_timeout : EXIT.ok;
+            }
+            case 'queue join': {
+                if (parsed.positionals.length)
+                    throw new AgentKitError('usage', 'queue join takes no arguments. Give your address with --email.');
+                const edgeUrl = resolveEdgeUrl(io.env.TAC_EDGE_URL, allowLocal), named = one(parsed, 'agent'), found = runningAgent(io.env);
+                const email = one(parsed, 'email') ?? (await io.ask?.('Email, only to offer you a seat: '));
+                if (!email?.trim())
+                    throw new AgentKitError('usage', 'queue join needs --email <address>. If you are an agent, ask the person you work for which one to use.');
+                const agent = named === undefined ? found ?? queueAgent((await io.ask?.(`Your coding agent (${QUEUE_AGENTS.join(', ')}) [other]: `))?.trim() || 'other') : queueAgent(named);
+                const ticket = await joinQueue({ email, agent, site: one(parsed, 'site'), ref: one(parsed, 'ref'), handle: one(parsed, 'handle') }, { ...http, edgeUrl, allowLocal });
+                print(ticket, ticketText(ticket));
+                return EXIT.ok;
             }
             case 'login': {
                 if (parsed.positionals.length)

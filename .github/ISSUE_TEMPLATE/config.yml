@@ -1,8 +1,11 @@
 blank_issues_enabled: false
 contact_links:
-  - name: Request tac.so alpha seat or account support
-    url: mailto:support@talkandcomment.com?subject=tac.so%20alpha%20seat
-    about: Questions about Talk & Comment Pro, private alpha access, or billing
+  - name: Get in line for a seat in the tac.so alpha
+    url: https://tac.so/queue
+    about: Seats go out from the front of the line. talkandcomment queue join takes a place too
+  - name: Account support
+    url: mailto:support@talkandcomment.com?subject=Account%20support
+    about: Questions about Talk & Comment Pro or billing
   - name: Report a security issue privately
     url: mailto:support@talkandcomment.com?subject=Security%20report%20(@talkandcomment/cli)
     about: Please do not open public issues for security vulnerabilities

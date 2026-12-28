@@ -29,6 +29,18 @@ function readSecret() {
         });
     });
 }
+async function ask(question) {
+    const lines = createInterface({ input: process.stdin, output: process.stderr });
+    try {
+        return await new Promise(resolve => {
+            lines.question(question, resolve);
+            lines.once('close', () => resolve(''));
+        });
+    }
+    finally {
+        lines.close();
+    }
+}
 process.exitCode = await runCli(process.argv.slice(2), {
     env: process.env,
     stdout: text => process.stdout.write(text),
@@ -38,5 +50,6 @@ process.exitCode = await runCli(process.argv.slice(2), {
     signal: controller.signal,
     credentials: fileCredentials(process.env),
     readSecret,
+    ...(process.stdin.isTTY && process.stderr.isTTY ? { ask } : {}),
     node: { version: process.versions.node, path: process.execPath, script: fileURLToPath(import.meta.url) },
 });

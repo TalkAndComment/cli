@@ -9,8 +9,7 @@ reply to it, and put the fixed page on the same link.
 - **Anyone, no account:** `talkandcomment read <link>` prints the title and length of a public voice
   note, and its transcript if it has one. Agents get the same through the `tac_read_note` tool.
 - **Talk & Comment Pro with a seat in the private alpha:** review rounds, which is every command that asks
-  for a key. Pro alone is not enough. To ask for a seat, write to
-  [support@talkandcomment.com](mailto:support@talkandcomment.com?subject=tac.so%20alpha%20seat).
+  for a key. Pro alone is not enough. Seats go out from a line, and [your agent can stand in it](#get-in-line-for-a-seat).
 
 ## Install
 
@@ -43,6 +42,29 @@ It takes `talkandcomment.com/p/...` and `tac.im/p/...` links. A note shared only
 Fields the note does not have are `null`. `source_host` is the site the note was recorded on; the full
 address is not published, so `source_url` is `null`. `pointer_events` holds pointer positions when the
 note was recorded with them.
+
+## Get in line for a seat
+
+```bash
+npx -y @talkandcomment/cli@latest queue join
+```
+
+It asks for your email address, takes a place in line for the tac.so alpha and prints your ticket. You need no key and
+no account. On the way it answers one question about a sample round, and that proof skips up to half the line.
+
+```bash
+talkandcomment queue join --email <address> --agent cursor --handle @sam --site example.com --ref <code> --json
+```
+
+- An agent that runs it has no one to ask at the terminal, so it needs `--email`. It should ask you which address to use.
+- `--agent` is `claude-code`, `cursor`, `codex`, `antigravity`, `omp` or `other`. Inside Claude Code, Cursor, Codex,
+  Antigravity and OMP it is found by itself.
+- `--handle` is public. Your address goes to tac.so and nowhere else, and only the host of `--site` is sent. Neither is on
+  the ticket.
+- `--ref` takes the code of the ticket you came with. You both move up about 5 places. That works once for each
+  network, and not on theirs.
+- The same address always gets the same ticket, so run it again to see where you are. There is also a form at
+  [tac.so/queue](https://tac.so/queue).
 
 ## Connect your agent
 

@@ -99,8 +99,17 @@ export function buildTools(deps) {
     };
     const withEdge = async (use) => {
         const current = (client ??= connect());
+        let edge;
         try {
-            return await use(await current);
+            edge = await current;
+        }
+        catch (error) {
+            if (client === current)
+                client = undefined;
+            throw error;
+        }
+        try {
+            return await use(edge);
         }
         catch (error) {
             const { code } = asAgentKitError(error);

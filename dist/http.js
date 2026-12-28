@@ -1,7 +1,7 @@
 import { AgentKitError } from './errors.js';
 export async function boundedRequest(url, init, options) {
-    const { status, contentType, bytes } = await boundedBytes(url, init, options);
-    return { status, contentType, body: new TextDecoder().decode(bytes) };
+    const { bytes, ...result } = await boundedBytes(url, init, options);
+    return { ...result, body: new TextDecoder().decode(bytes) };
 }
 export async function boundedBytes(url, init, options) {
     const target = new URL(url);
@@ -25,7 +25,8 @@ export async function boundedBytes(url, init, options) {
             throw new AgentKitError('too_large', `The response from ${target.origin} exceeds ${options.maxBytes} bytes.`);
         }
         const bytes = await readCapped(response, options.maxBytes, target.origin);
-        return { status: response.status, contentType: (response.headers.get('content-type') ?? '').toLowerCase(), bytes };
+        const wait = /^[1-9]\d{0,5}$/.exec(response.headers.get('retry-after') ?? '')?.[0];
+        return { status: response.status, contentType: (response.headers.get('content-type') ?? '').toLowerCase(), ...(wait ? { retryAfter: Number(wait) } : {}), bytes };
     }
     catch (error) {
         if (error instanceof AgentKitError)
