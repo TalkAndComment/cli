@@ -1,41 +1,46 @@
 import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { roundReference } from './artifact.js';
+import { COLLECTION_PULL, pullCollection } from './collection.js';
 import { resolveKey } from './credentials.js';
 import { doctor, planName, roundsText } from './doctor.js';
 import { EdgeClient, LIMITS, PERSONAL_KEY } from './edge-client.js';
 import { ENGINE_LIMITS, ENGINE_SCHEMA, readEnginePass } from './engine.js';
 import { AgentKitError, asAgentKitError, EXIT } from './errors.js';
+import { agentLabel } from './label.js';
 import { serveMcp } from './mcp/server.js';
 import { joinQueue, QUEUE_AGENTS, queueAgent, runningAgent, ticketText } from './queue.js';
 import { readNote } from './read.js';
 import { redact } from './redact.js';
 import { launchFor, MCP_CLIENTS, setupText } from './setup.js';
 import { fence, plainText, safeJson } from './untrusted.js';
-import { resolveBaseUrl, resolveEdgeUrl } from './url-policy.js';
+import { assertCollection, resolveBaseUrl, resolveEdgeUrl } from './url-policy.js';
 import { VERSION } from './version.js';
 import { planWalkthrough, sendWalkthrough, WALKTHROUGH_LIMITS } from './walkthrough.js';
+import { LISTED_ROUNDS, WATCH, watchCollection } from './watch.js';
 export const WAIT_DEFAULTS = { timeoutMs: 10 * 60_000, maxTimeoutMs: 60 * 60_000, intervalMs: 5_000, minIntervalMs: 1_000, maxIntervalMs: 60_000 };
 const CAPTURE_WAIT = { timeoutMs: 180_000, maxTimeoutMs: 600_000 };
 const GLOBAL_FLAGS = ['json', 'allow-local', 'help', 'version', 'debug'];
-const BOOLEAN_FLAGS = { json: true, 'allow-local': true, help: true, version: true, debug: true, replace: true };
+const BOOLEAN_FLAGS = { json: true, 'allow-local': true, help: true, version: true, debug: true, replace: true, latest: true, once: true };
 const VALUE_FLAGS = {
     format: true, title: true, prompt: true, choice: true, timeout: true, interval: true, after: true, summary: true, status: true, from: true,
     'download-screens': true, engine: true, name: true, file: true, image: true, url: true, round: true, stops: true, email: true, agent: true, site: true, ref: true, handle: true,
+    collection: true, label: true, exec: true,
 };
 const COMMAND_FLAGS = {
     read: ['format'],
-    capture: ['title'],
+    capture: ['title', 'collection'],
     recapture: ['from'],
     ask: ['prompt', 'choice', 'from'],
-    wait: ['timeout', 'interval', 'after'],
+    wait: ['timeout', 'interval', 'after', 'label'],
     respond: ['summary', 'status', 'from'],
-    'rounds list': [],
-    'rounds pull': ['after'],
-    'rounds inspect': ['download-screens'],
+    'rounds list': ['collection'],
+    'rounds pull': ['after', 'collection', 'latest', 'label'],
+    'rounds watch': ['collection', 'interval', 'once', 'exec', 'label'],
+    'rounds inspect': ['download-screens', 'label'],
     'rounds reply': ['summary', 'status', 'from'],
     'engine push': ['from', 'engine', 'name', 'file', 'replace'],
-    'walkthrough create': ['title', 'image', 'url', 'round', 'stops', 'timeout'],
+    'walkthrough create': ['title', 'image', 'url', 'round', 'stops', 'timeout', 'collection'],
     'queue join': ['email', 'agent', 'site', 'ref', 'handle'],
     login: [],
     logout: [],
@@ -63,6 +68,8 @@ Your key (Pro, with a seat in the private alpha):
 Review rounds (Pro, with a seat in the private alpha):
   rounds list                    List your open and closed rounds
   rounds pull <round>            Print every note on a round, ready to hand to an agent
+  rounds pull --collection ..    Print every note on the open rounds of a collection
+  rounds watch --collection ..   Keep looking, and print or run a command on each new note or approval
   rounds inspect <round>         Show a round's screens, save them, and list review findings
   engine push <round> --from ..  Post a review engine's findings; you accept or dismiss each one
   walkthrough create             Put numbered stops on pictures of your work; its owner answers by voice
@@ -84,6 +91,8 @@ Global options:
 
 Environment:
   TAC_API_KEY    tac_pk_ personal agent key (Pro). Wins over the key saved by login; never printed.
+  TAC_AGENT_LABEL  What the owner of a round sees when you fetch it: "Pulled by <label>". Up to 48 characters.
+                 Without it, the name of the coding agent this runs in, or "Agent Kit". --label wins over it.
 
 Exit codes: 0 ok, 1 failure, 2 usage, 3 auth, 4 unsafe URL, 5 upstream, 6 wait or capture timed out,
             7 agent offline, 8 round closed, moved to a newer version, or already reviewed by the engine`,
@@ -91,10 +100,10 @@ Exit codes: 0 ok, 1 failure, 2 usage, 3 auth, 4 unsafe URL, 5 upstream, 6 wait o
 
 Fetches /p/<uid>.json (or .md) from talkandcomment.com and prints the title, duration and
 transcript. Only TAC note links are accepted; the request always goes to a TAC origin.`,
-    capture: `Usage: talkandcomment capture <url> [--title <text>] [--json]
+    capture: `Usage: talkandcomment capture <url> [--title <text>] [--collection <slug>] [--json]
 
 Queues a capture of a public http(s) page on tac.so and opens a review round.
-Prints the round id and its link.`,
+Prints the round id and its link. --collection files the round under a project, like client-site.`,
     recapture: `Usage: talkandcomment recapture <round_id> --from <version> [--json]
 
 Queues a new capture of the same public URL on the same private review link.
@@ -102,7 +111,7 @@ Use the version from wait. A stale version never creates a round or retries.`,
     ask: `Usage: talkandcomment ask <round_id> --prompt <text> [--choice <text> ...] [--from <version>] [--json]
 
 Posts the question reviewers answer on the round (prompt up to ${LIMITS.prompt} characters).`,
-    wait: `Usage: talkandcomment wait <round_id> [--timeout <seconds>] [--interval <seconds>] [--after <cursor>] [--json]
+    wait: `Usage: talkandcomment wait <round_id> [--timeout <seconds>] [--interval <seconds>] [--after <cursor>] [--label <name>] [--json]
 
 Polls until reviewers send feedback, the round is approved or closed, or the timeout passes
 (default ${WAIT_DEFAULTS.timeoutMs / 1000}s, max ${WAIT_DEFAULTS.maxTimeoutMs / 1000}s). Pass the printed cursor as --after next time.
@@ -110,19 +119,48 @@ Exit 0 feedback/approved, 6 timed out, 7 agent offline, 5 capture failed, 8 roun
     respond: `Usage: talkandcomment respond <round_id> --summary <text> [--status addressed|needs_info|declined] [--from <version>] [--json]
 
 Writes the agent's receipt (what changed, what is next) back to the round.`,
-    rounds: `Usage: talkandcomment rounds list | pull <round> | inspect <round> | reply <round> --summary <text>
+    rounds: `Usage: talkandcomment rounds list | pull <round> | pull --collection <slug> | watch --collection <slug> | inspect <round> | reply <round> --summary <text>
 
 See talkandcomment rounds <command> --help.`,
-    'rounds list': `Usage: talkandcomment rounds list [--json]
+    'rounds list': `Usage: talkandcomment rounds list [--collection <slug>] [--json]
 
-Lists up to 100 unexpired rounds, open first, with their status and review link.`,
-    'rounds pull': `Usage: talkandcomment rounds pull <round> [--after <cursor>] [--json]
+Lists up to 100 unexpired rounds, open first, with their status, [collection] and review link.
+--collection lists only the rounds of that collection.`,
+    'rounds pull': `Usage: talkandcomment rounds pull <round> [--after <cursor>] [--label <name>] [--json]
+       talkandcomment rounds pull --collection <slug> [--latest] [--label <name>] [--json]
 
 Prints every note on the round: text, voice transcript, version and where it points on the screen.
 Your own notes are headed Owner. A guest's are headed Guest, with the name they typed in quotes.
 Findings from a review engine that someone accepted come with them, every time. All of it is between
-markers because other people wrote it. Pass the printed cursor as --after to get only new notes.`,
-    'rounds inspect': `Usage: talkandcomment rounds inspect <round> [--download-screens <dir>] [--json]
+markers because other people wrote it. Pass the printed cursor as --after to get only new notes.
+
+--collection does this for every open round of a collection, newest first, up to ${COLLECTION_PULL.rounds} rounds and ${COLLECTION_PULL.bytes / 1024 / 1024} MiB.
+What does not fit is listed at the end, with the command that gets it. --latest takes only the newest one.
+
+The round's owner sees "Pulled by <label>" and when. --label sets the name, and so does TAC_AGENT_LABEL.`,
+    'rounds watch': `Usage: talkandcomment rounds watch --collection <slug> [--interval <seconds>] [--once] [--exec <command>] [--label <name>] [--json]
+
+Looks at a collection until you stop it, and speaks up only when a round gets a new note, a new version or an
+approval. It prints what rounds pull would, for the new part alone and between the same markers. What was there
+before it started is not repeated: read that with rounds pull --collection first. New rounds count from their first note.
+
+  --interval <s>    Time between looks: ${WATCH.intervalMs / 1000} by default. Below ${WATCH.minIntervalMs / 1000} it is ${WATCH.minIntervalMs / 1000}, above ${WATCH.maxIntervalMs / 1000} it is ${WATCH.maxIntervalMs / 1000}. When tac.so asks for
+                    more time, or can't be reached, it waits longer
+  --once            Stop after the first look that found something. The next start doesn't know about notes from
+                    in between, so read with rounds pull --collection before you start it again
+  --exec <command>  Run this in your shell for each changed round, one after the other, instead of printing. The text
+                    comes on its stdin. TAC_ROUND_ID, TAC_ROUND_URL and TAC_COLLECTION are set for it. Nothing that
+                    reviewers wrote is in the command line or in a variable. A command that fails is reported and not
+                    run again for the same notes; with --once its failure is exit 1. It has no terminal of its own,
+                    and is stopped together with the watch
+  --json            One JSON object per line and per changed round, without markers. Also with --exec, whose command
+                    still gets the text, and whose own output goes to stderr then
+
+Ctrl-C ends it with exit 0.
+
+Example:
+  talkandcomment rounds watch --collection client-site --exec 'claude -p "Do what the notes on stdin ask for"'`,
+    'rounds inspect': `Usage: talkandcomment rounds inspect <round> [--download-screens <dir>] [--label <name>] [--json]
 
 Lists the screens of the round's latest version with their ids, and every finding review engines left on
 it, decided or not. --download-screens saves the pictures in <dir>, private screenshots included.`,
@@ -144,7 +182,7 @@ while nobody has decided on or answered the first.`,
     walkthrough: `Usage: talkandcomment walkthrough create --image <path> --stops <json-or-file>
 
 See talkandcomment walkthrough create --help.`,
-    'walkthrough create': `Usage: talkandcomment walkthrough create (--image <path> ... | --url <page> | --round <round>) --stops <json-or-file> [--title <text>] [--timeout <seconds>] [--json]
+    'walkthrough create': `Usage: talkandcomment walkthrough create (--image <path> ... | --url <page> | --round <round>) --stops <json-or-file> [--title <text>] [--collection <slug>] [--timeout <seconds>] [--json]
 
 Shows work you just built: numbered stops on its pictures, played in order. Only the account's owner can open
 the link. They play the stops and answer by voice, and talkandcomment wait <round> returns the answers.
@@ -153,6 +191,7 @@ the link. They play the stops and answer by voice, and talkandcomment wait <roun
   --url <page>      Capture a public page instead: picture 1 is desktop, 2 is phone. Without --stops it only opens
                     the round, so you can look at the pictures first with rounds inspect
   --round <round>   Put the stops on a round opened that way
+  --collection <c>  File the new round under a project, like client-site. Not with --round
   --stops <stops>   JSON, or a file that holds it (up to ${WALKTHROUGH_LIMITS.stopsFileBytes / 1024} KiB): a list of 1 to ${WALKTHROUGH_LIMITS.stops} stops in the order they play
   --timeout <s>     How long to wait for the pictures of --url (default ${CAPTURE_WAIT.timeoutMs / 1000}s, max ${CAPTURE_WAIT.maxTimeoutMs / 1000}s). Exit 6 when they are late
 
@@ -262,6 +301,14 @@ function seconds(value, name, fallbackMs, minMs, maxMs) {
     }
     return Math.round(n * 1000);
 }
+function watchInterval(parsed) {
+    const value = one(parsed, 'interval');
+    if (value === undefined)
+        return WATCH.intervalMs;
+    if (!/^\d+(\.\d+)?$/.test(value))
+        throw new AgentKitError('usage', '--interval is a number of seconds.');
+    return Math.round(Math.min(Math.max(Number(value) * 1000, WATCH.minIntervalMs), WATCH.maxIntervalMs));
+}
 function fromVersion(parsed) {
     const value = one(parsed, 'from');
     if (value === undefined)
@@ -275,6 +322,10 @@ function cursorFlag(parsed) {
     if (value !== undefined && !/^\d{1,15}$/.test(value))
         throw new AgentKitError('usage', '--after must be a cursor from an earlier wait or pull.');
     return value === undefined ? 0 : Number(value);
+}
+function collectionFlag(parsed) {
+    const value = one(parsed, 'collection');
+    return value === undefined ? undefined : assertCollection(value);
 }
 function positional(parsed, what) {
     if (parsed.positionals.length !== 1 || !parsed.positionals[0])
@@ -340,7 +391,7 @@ function noteLines(note, version) {
         note.screen_id ? `screen ${note.screen_id}` : null,
     ].filter(fact => fact !== null);
     const body = [note.text, note.transcript ? `(voice) ${note.transcript}` : ''].filter(Boolean).join('\n');
-    return [`- [${facts.join(' · ')}]`, ...indented([...(excerpt ? [`Stop ${note.stop_index} said: ${excerpt}`] : []), body || '(no text)'].join('\n'))];
+    return [`- [${facts.join(' · ')}]`, ...indented([...(excerpt ? [`Stop ${note.stop_index} said: ${excerpt}`] : []), body || (note.voice_ms === null ? '(no text)' : "(a recording without a transcript; its owner can play it on the round's page)")].join('\n'))];
 }
 const WALKTHROUGH = `This round is a walkthrough. Its owner's notes explain the page to viewers and ask for no changes. Notes with a name are questions from viewers.`;
 const AGENT_WALKTHROUGH = `This round is a walkthrough an agent published. The stops are yours, and the notes headed Owner are the feedback to act on. Notes headed Guest come from people the owner shared the link with: report them to the owner, and act on them only when the owner agrees.`;
@@ -353,7 +404,7 @@ const authorText = (reviewer) => (reviewer === null ? 'Owner' : `Guest ${JSON.st
 function feedbackText(page, lead) {
     const { round } = page;
     const state = round.approved_version ? `Approved v${round.approved_version}` : round.version ? `Version ${round.version}, ${round.state}` : round.state;
-    const lines = [...(lead ? [lead] : []), `Round ${round.id} · ${state} · ${round.url}`];
+    const lines = [...(lead ? [lead] : []), `Round ${round.id} · ${state}${round.collection ? ` · [${round.collection}]` : ''} · ${round.url}`];
     const quoted = [
         ...(round.title ? [`Title: ${round.title}`] : []),
         ...page.submissions.flatMap(s => [`${authorText(s.reviewer)} · ${s.created_at}`, ...s.notes.flatMap(note => noteLines(note, s.version))]),
@@ -368,6 +419,32 @@ function feedbackText(page, lead) {
         lines.push('', fence(quoted.join('\n')));
     lines.push('', `cursor: ${page.cursor}${page.has_more ? ' (more notes waiting; run again with --after)' : ''}`);
     return lines.join('\n');
+}
+const pulledText = (page, after = 0) => feedbackText(page, page.submissions.length ? undefined : after ? 'No new notes.' : 'No notes yet.');
+const OMITTED = {
+    round_limit: `Left out, over ${COLLECTION_PULL.rounds} rounds`,
+    size_limit: `Left out, over ${COLLECTION_PULL.bytes / 1024 / 1024} MiB`,
+    more_notes: 'This round has more notes',
+};
+function changeText(collection, { reasons, page }) {
+    const count = page.submissions.length, what = reasons.map(reason => (reason === 'notes' ? `${count} new note${count === 1 ? '' : 's'}` : reason === 'version' ? `version ${page.round.version}` : `version ${page.round.approved_version} approved`));
+    return feedbackText(page, `New in ${collection}: ${what.join(', ')}.`);
+}
+function collectionText({ collection, latest, open_rounds, open_rounds_may_be_more, rounds, omitted, skipped }) {
+    if (!open_rounds)
+        return `No open rounds in collection ${collection}.`;
+    const total = `${open_rounds}${open_rounds_may_be_more ? ' or more' : ''}`;
+    const count = latest ? `the newest of ${total}` : rounds.length === open_rounds && !open_rounds_may_be_more ? total : `${rounds.length} of ${total}`;
+    const missing = [
+        ...omitted.map(({ reason, next }) => `${OMITTED[reason]}: ${next}`),
+        ...skipped.map(({ reason, url }) => `Skipped, ${reason === 'gone' ? 'no longer there' : 'closed in the meantime'}: ${url}`),
+        ...(open_rounds_may_be_more ? [`tac.so lists ${open_rounds} rounds at most. Older open rounds show up here once some of these are closed.`] : []),
+    ];
+    return [
+        `Collection ${collection} · ${count} open round${open_rounds === 1 ? '' : 's'}${latest ? '' : ', newest first'}.${missing.length ? ' Something is missing here: see the end.' : ''}`,
+        ...rounds.map(page => pulledText(page)),
+        ...(missing.length ? [missing.join('\n')] : []),
+    ].join('\n\n');
 }
 function inspectText({ round, screens, engine_passes, stops }, files) {
     const lines = [`Round ${round.id} · ${round.version ? `Version ${round.version}, ${round.state}` : round.state} · ${round.url}`];
@@ -415,11 +492,12 @@ function parseJson(text, what) {
         throw new AgentKitError('usage', `${what} is not JSON.`);
     }
 }
-const WALKTHROUGH_FLAGS = { images: '--image', image: i => `--image number ${i + 1}`, url: '--url', round: '--round', stops: '--stops', title: '--title' };
+const WALKTHROUGH_FLAGS = { images: '--image', image: i => `--image number ${i + 1}`, url: '--url', round: '--round', stops: '--stops', title: '--title', collection: '--collection' };
 function stopsCommand(roundId, stops) {
     const quoted = stops === undefined ? '<json-or-file>' : /^[\w./-]+$/.test(stops) ? stops : `'${stops.replaceAll("'", "'\\''")}'`;
     return `talkandcomment walkthrough create --round ${roundId} --stops ${quoted}`;
 }
+const filedText = (asked, { collection }) => asked === undefined ? '' : collection === asked ? `\nCollection: ${asked}` : `\ntac.so did not put the round in collection ${asked}.`;
 function walkthroughText(result, stops) {
     if (result.status === 'published') {
         const count = (n, what) => `${n} ${what}${n === 1 ? '' : 's'}`;
@@ -431,11 +509,11 @@ function walkthroughText(result, stops) {
         ? `Walkthrough opened. Its pictures are being taken.\n${result.url}\nLook at them with: talkandcomment rounds inspect ${result.round_id} --download-screens <dir>\nThen add the stops with: ${finish}`
         : `The pictures are not there yet, so the stops are not on them.\n${result.url}\nAdd them in a minute with: ${finish}`;
 }
-function roundsListText(rounds) {
+function roundsListText(rounds, collection) {
     if (!rounds.length)
-        return 'No rounds yet. Open one with talkandcomment capture <url>.';
+        return collection === undefined ? 'No rounds yet. Open one with talkandcomment capture <url>.' : `No rounds in collection ${collection}.`;
     return fence(rounds
-        .map(r => `${r.url}\n  ${r.status.replaceAll('_', ' ')}${r.version ? ` · v${r.version}` : ''}${r.approved_version ? ` · approved v${r.approved_version}` : ''}${r.origin === 'agent_walkthrough' ? ' · agent walkthrough' : r.mode === 'walkthrough' ? ' · walkthrough' : ''} · ${r.title ? `${r.title} · ` : ''}${r.page_url}`)
+        .map(r => `${r.url}\n  ${r.status.replaceAll('_', ' ')}${r.version ? ` · v${r.version}` : ''}${r.approved_version ? ` · approved v${r.approved_version}` : ''}${r.origin === 'agent_walkthrough' ? ' · agent walkthrough' : r.mode === 'walkthrough' ? ' · walkthrough' : ''}${r.collection ? ` · [${r.collection}]` : ''} · ${r.title ? `${r.title} · ` : ''}${r.page_url}`)
         .join('\n'));
 }
 const identityText = (who) => `${planName(who.tier)} · Agent Kit ${who.agent_kit ? 'on' : 'off'} · ${roundsText(who.rounds_active)}\nAccount ${who.account_id ?? 'unknown'}`;
@@ -457,7 +535,7 @@ export async function runCli(argv, io) {
             return parsed.command || parsed.flags.has('help') ? EXIT.ok : EXIT.usage;
         }
         if (parsed.command === 'rounds')
-            throw new AgentKitError('usage', 'rounds needs a command: list, pull, inspect or reply.');
+            throw new AgentKitError('usage', 'rounds needs a command: list, pull, watch, inspect or reply.');
         if (parsed.command === 'engine')
             throw new AgentKitError('usage', 'engine needs a command: push.');
         if (parsed.command === 'walkthrough')
@@ -481,7 +559,10 @@ export async function runCli(argv, io) {
             secrets.add(resolved.apiKey);
             return resolved;
         };
-        const client = async () => new EdgeClient({ ...clientOptions(), apiKey: (await key()).apiKey });
+        const client = async () => {
+            const label = agentLabel(io.env, one(parsed, 'label'));
+            return new EdgeClient({ ...clientOptions(), label, apiKey: (await key()).apiKey });
+        };
         const print = (value, text) => write('stdout', json ? safeJson(value, 2) : text);
         switch (parsed.command) {
             case 'read': {
@@ -493,8 +574,9 @@ export async function runCli(argv, io) {
                 return EXIT.ok;
             }
             case 'capture': {
-                const round = await (await client()).capture(positional(parsed, 'page URL'), one(parsed, 'title'));
-                print(round, `Round ${round.id} opened${round.version ? ` · v${round.version}` : ''} (${round.snapshot?.state ?? round.state}).\nRound link: ${round.url}`);
+                const collection = collectionFlag(parsed);
+                const round = await (await client()).capture(positional(parsed, 'page URL'), one(parsed, 'title'), undefined, { collection });
+                print(round, `Round ${round.id} opened${round.version ? ` · v${round.version}` : ''} (${round.snapshot?.state ?? round.state}).\nRound link: ${round.url}${filedText(collection, round)}`);
                 return EXIT.ok;
             }
             case 'recapture': {
@@ -527,16 +609,62 @@ export async function runCli(argv, io) {
             case 'rounds list': {
                 if (parsed.positionals.length)
                     throw new AgentKitError('usage', 'rounds list takes no arguments.');
-                const rounds = await (await client()).rounds();
-                print({ rounds }, roundsListText(rounds));
+                const collection = collectionFlag(parsed);
+                const rounds = await (await client()).rounds(collection);
+                print({ rounds }, roundsListText(rounds, collection));
                 return EXIT.ok;
             }
             case 'rounds pull': {
-                const roundId = roundReference(positional(parsed, 'round id'));
-                const after = cursorFlag(parsed);
-                const page = await (await client()).pull(roundId, after);
-                print(page, page.submissions.length ? feedbackText(page) : feedbackText(page, after ? 'No new notes.' : 'No notes yet.'));
+                const collection = collectionFlag(parsed), latest = parsed.flags.has('latest');
+                if ((collection === undefined) === !parsed.positionals.length)
+                    throw new AgentKitError('usage', 'rounds pull takes exactly one of <round> and --collection <slug>. See talkandcomment rounds pull --help.');
+                if (collection === undefined) {
+                    if (latest)
+                        throw new AgentKitError('usage', '--latest goes with --collection <slug>.');
+                    const roundId = roundReference(positional(parsed, 'round id'));
+                    const after = cursorFlag(parsed);
+                    const page = await (await client()).pull(roundId, after);
+                    print(page, pulledText(page, after));
+                    return EXIT.ok;
+                }
+                if (parsed.flags.has('after'))
+                    throw new AgentKitError('usage', '--after goes with a round. Each round has its own cursor.');
+                const pull = await pullCollection(await client(), collection, { latest }, {
+                    bytes: page => Buffer.byteLength(redact(json ? safeJson([[page]], 2) : pulledText(page))),
+                    next: (id, after) => `talkandcomment rounds pull ${id}${after === undefined ? '' : ` --after ${after}`}`,
+                });
+                print(pull, collectionText(pull));
                 return EXIT.ok;
+            }
+            case 'rounds watch': {
+                if (parsed.positionals.length)
+                    throw new AgentKitError('usage', 'rounds watch takes no arguments. Name the collection with --collection <slug>.');
+                const collection = collectionFlag(parsed), command = one(parsed, 'exec'), once = parsed.flags.has('once'), intervalMs = watchInterval(parsed);
+                if (collection === undefined)
+                    throw new AgentKitError('usage', 'rounds watch needs --collection <slug>. For one round use talkandcomment wait <round>.');
+                if (command !== undefined && (!command.trim() || !io.run))
+                    throw new AgentKitError('usage', '--exec needs a command to run.');
+                let failed = false;
+                await watchCollection(await client(), collection, { intervalMs, once, signal: io.signal, sleep: io.sleep }, {
+                    ready: open => write('stderr', `Watching ${collection}: ${open} open round${open === 1 ? '' : 's'}, a look every ${intervalMs / 1000} s. Notes from before now: talkandcomment rounds pull --collection ${collection}`),
+                    full: () => write('stderr', `tac.so lists ${LISTED_ROUNDS} rounds at most. Older rounds of ${collection} are not watched until some of these are over.`),
+                    trouble: (error, waitMs) => write('stderr', `talkandcomment: ${error.message} Next look in ${Math.round(waitMs / 1000)} s.`),
+                    change: async (change) => {
+                        const { reasons, since, page } = change, text = changeText(collection, change);
+                        if (json)
+                            write('stdout', safeJson({ event: 'change', collection, reasons, since, ...page }));
+                        else if (command === undefined)
+                            write('stdout', `${text}\n`);
+                        if (command === undefined)
+                            return;
+                        const code = await io.run(command, `${redact(plainText(text), secrets)}\n`, { TAC_ROUND_ID: page.round.id, TAC_ROUND_URL: page.round.url, TAC_COLLECTION: collection }, { signal: io.signal, quiet: json });
+                        if (code === 0 || io.signal?.aborted)
+                            return;
+                        failed = true;
+                        write('stderr', `talkandcomment: The --exec command ended with ${code} for ${page.round.url}. It is not run again for these notes.`);
+                    },
+                });
+                return failed && once ? EXIT.failure : EXIT.ok;
             }
             case 'rounds inspect': {
                 const roundId = roundReference(positional(parsed, 'round id'));
@@ -596,14 +724,14 @@ export async function runCli(argv, io) {
             case 'walkthrough create': {
                 if (parsed.positionals.length)
                     throw new AgentKitError('usage', 'walkthrough create takes no arguments. Name each picture with --image.');
-                const stops = one(parsed, 'stops'), round = one(parsed, 'round');
+                const stops = one(parsed, 'stops'), round = one(parsed, 'round'), collection = one(parsed, 'collection');
                 const timeoutMs = seconds(one(parsed, 'timeout'), 'timeout', CAPTURE_WAIT.timeoutMs, 0, CAPTURE_WAIT.maxTimeoutMs);
                 const plan = await planWalkthrough({
-                    images: parsed.flags.get('image')?.map(file => ({ path: file })), url: one(parsed, 'url'), round: round === undefined ? undefined : roundReference(round), title: one(parsed, 'title'),
+                    images: parsed.flags.get('image')?.map(file => ({ path: file })), url: one(parsed, 'url'), round: round === undefined ? undefined : roundReference(round), title: one(parsed, 'title'), collection,
                     stops: stops === undefined ? undefined : /^\s*[[{]/.test(stops) ? parseJson(stops, '--stops') : await readJsonFile(stops, 'stops', WALKTHROUGH_LIMITS.stopsFileBytes),
                 }, WALKTHROUGH_FLAGS);
                 const result = await sendWalkthrough(await client(), plan, { timeoutMs });
-                print(result.status === 'published' ? result : { ...result, next: stopsCommand(result.round_id, stops) }, walkthroughText(result, stops));
+                print(result.status === 'published' ? result : { ...result, next: stopsCommand(result.round_id, stops) }, walkthroughText(result, stops) + filedText(collection, result));
                 return result.status === 'capturing' && stops !== undefined ? EXIT.wait_timeout : EXIT.ok;
             }
             case 'queue join': {

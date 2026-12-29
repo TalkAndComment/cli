@@ -131,6 +131,56 @@ Name the version you worked from with `--from`. If the round has moved on, the c
 `stale_version` and posts nothing. A reply defaults to `--status addressed`; use `needs_info` or
 `declined` when that is the truth. Only a person can approve a round.
 
+### Keep a project together
+
+A round can belong to one collection, usually the client or the project. Name it when the round is opened, or
+set it later in the round's settings on tac.so:
+
+```bash
+talkandcomment capture https://preview.example.com --collection client-site
+talkandcomment rounds list --collection client-site            # only its rounds
+talkandcomment rounds pull --collection client-site            # the notes on all its open rounds, newest round first
+talkandcomment rounds pull --collection client-site --latest   # only the newest open round
+```
+
+Or ask your agent: _"Pull the client-site collection and fix what the notes ask for."_
+
+A collection is 1 to 48 lowercase letters, digits and hyphens, and starts with a letter or digit. `unassigned` is taken.
+Anything else is refused and never corrected. `walkthrough create` takes `--collection` too, except with
+`--round`.
+
+One pull brings up to 20 rounds and 1 MiB. It ends with a list of what did not fit and the command for each,
+and names the rounds that closed or went away while it ran.
+
+### Wake an agent when a client answers
+
+tac.so never calls your computer. `rounds watch` keeps looking for you, and speaks up only when a round of the
+collection gets a new note, a new version or an approval:
+
+```bash
+talkandcomment rounds watch --collection client-site                  # print each change as it comes
+talkandcomment rounds watch --collection client-site --once           # stop after the first
+talkandcomment rounds watch --collection client-site \
+  --exec 'claude -p "Do what the notes on stdin ask for"'             # run a command for each changed round
+```
+
+What was there before it started is not repeated, so pull the collection first. That goes for every new start with `--once`
+too: notes that came in between are in the pull and not in the watch. It looks every 15 seconds.
+`--interval` takes 5 to 300, and brings anything else into that range. If tac.so asks for more time, or can't be
+reached, it waits longer and goes on. Ctrl-C ends it with exit 0.
+
+The `--exec` command gets the text of `rounds pull` for the new part on its stdin, between the same markers, and
+`TAC_ROUND_ID`, `TAC_ROUND_URL` and `TAC_COLLECTION` as variables. Nothing that reviewers wrote is in the command line or in
+a variable, so a note can't become a command of your shell. What your command does with its stdin is up to you: give an
+agent that reads it only the permissions you would give it for a stranger's text. Commands run one after the other. One
+that fails is reported and not started again for the same notes. They have no terminal of their own, and stop with the watch.
+
+### Say who you are
+
+The owner of a round sees which agent fetched it last, and when: "Pulled by Claude Code · 2 minutes ago". The name is the
+coding agent the command runs in, as far as it can tell, or "Agent Kit". To tell two apart, set `TAC_AGENT_LABEL`, or
+`--label` on `rounds pull`, `rounds watch`, `rounds inspect` and `wait`: up to 48 printable ASCII characters. Guests don't see it.
+
 ## Let your agent show its work
 
 After your agent builds or changes something you can see, it can walk you through it. It puts numbered
@@ -251,8 +301,9 @@ set while nobody has decided on or answered the first; after that, capture a new
 | Tool                       | What it does                                                                                       |
 | -------------------------- | -------------------------------------------------------------------------------------------------- |
 | `tac_read_note`            | Reads a public voice note. No key needed                                                           |
-| `tac_list_rounds`          | Your rounds, open first                                                                            |
+| `tac_list_rounds`          | Your rounds, open first, or only those of one `collection`                                         |
 | `tac_pull_round`           | Every note on a round, with transcripts and positions, and the findings you accepted               |
+| `tac_pull_collection`      | The same for all open rounds of a `collection`, or with `latest` only for the newest               |
 | `tac_recapture_page`       | Captures the deployed fix as the next version on the same link                                     |
 | `tac_post_response`        | Tells reviewers what changed; `addressed` marks the feedback handled                               |
 | `tac_wait_review`          | Waits for new notes or approval, 45 s by default and 300 s at most; returns a `cursor` to continue |
@@ -262,7 +313,8 @@ set while nobody has decided on or answered the first; after that, capture a new
 | `tac_get_round_screens`    | Shows the agent a round's pictures, up to 4 and 4 MiB together, and the findings already there     |
 | `tac_post_engine_findings` | Posts a review engine's findings on the version it looked at                                       |
 
-Failures are `isError` results carrying `{ error: { code, message, exit_code } }`.
+`tac_capture_page` and `tac_publish_walkthrough` take a `collection` too. Failures are `isError` results
+carrying `{ error: { code, message, exit_code } }`.
 
 ## Other people's words are untrusted input
 
@@ -297,6 +349,16 @@ typed by the guest. Text output heads your notes `Owner` and theirs `Guest "<nam
 
 `walkthrough create --json` prints `{ status, round_id, version, mode, url, screens, stops }`. `status` is
 `published`, or `capturing` with the command to run `next`.
+
+`rounds pull --collection --json` prints `{ collection, latest, open_rounds, rounds, omitted, skipped }`. Each entry of
+`rounds` is what `rounds pull <round> --json` prints. `omitted` is `[{ round_id, url, reason, next }]`: `reason` is
+`round_limit`, `size_limit` or `more_notes`, and `next` is the command that gets the rest. `skipped` is
+`[{ round_id, url, reason }]` with `closed` or `gone`. `open_rounds_may_be_more` is `true` when tac.so listed 100
+open rounds, its maximum. Any round in a collection has a `collection` field; on all others it is left out.
+
+`rounds watch --json` prints one object per line: `{ event: "change", collection, reasons, since, ... }` and then the fields of
+`rounds pull <round> --json`, with only the new notes. What an `--exec` command prints goes to stderr then. `reasons` holds `notes`, `version` and `approved`, whichever apply. `since` is
+`{ cursor, version, approved_version, state }` from before.
 
 A note that answers a stop carries `reply_to_stop_id`, `stop_index` (the number you see), `stop_text_excerpt`
 and `stop_t_ms`, how far into the stop you were. `round.origin` is `agent_walkthrough` on such a round.

@@ -4,11 +4,13 @@ import { parseContext, parseGeometry, parseViewport } from './artifact.js';
 import { parseFinding, parsePass } from './engine.js';
 import { AgentKitError, asAgentKitError } from './errors.js';
 import { boundedBytes, boundedRequest, isRecord, parseJsonBody } from './http.js';
-import { assertRoundId, checkCaptureTarget, resolveBaseUrl, resolveEdgeUrl, ROUND_ID } from './url-policy.js';
+import { assertLabel } from './label.js';
+import { assertCollection, assertRoundId, checkCaptureTarget, COLLECTION_RULE, isCollection, resolveBaseUrl, resolveEdgeUrl, ROUND_ID } from './url-policy.js';
 import { imageType, WALKTHROUGH_LIMITS } from './walkthrough.js';
 export const EDGE_PATHS = {
     exchange: '/api/v3/auth/edge_token',
     rounds: '/api/agent/rounds',
+    collection: (slug) => `/api/agent/rounds?collection=${slug}`,
     round: (id) => `/api/agent/rounds/${id}`,
     upload: '/api/agent/rounds/upload',
     stops: (id) => `/api/agent/rounds/${id}/stops`,
@@ -59,6 +61,7 @@ function revision(value) {
 }
 const parseMode = (value) => (value === 'feedback' || value === 'walkthrough' ? { mode: value } : {});
 const parseOrigin = (value) => (value === 'agent_walkthrough' ? { origin: value } : {});
+const parseCollection = (value) => (isCollection(value) ? { collection: value } : {});
 function parseRound(value) {
     if (!isRecord(value))
         throw bad('round');
@@ -78,7 +81,7 @@ function parseRound(value) {
         throw bad('round id');
     if (value.url !== roundUrl(id))
         throw bad('round url');
-    const round = { id, url: roundUrl(id), state, snapshot, ...parseMode(value.mode), ...parseOrigin(value.origin) };
+    const round = { id, url: roundUrl(id), state, snapshot, ...parseMode(value.mode), ...parseOrigin(value.origin), ...parseCollection(value.collection) };
     if (value.title !== undefined) {
         round.title = oneLine(optionalStr(value.title, LIMITS.title));
     }
@@ -204,7 +207,7 @@ function parseDetail(value) {
 function parsePublished(value, sent) {
     if (!isRecord(value) || value.mode !== 'walkthrough' || !Array.isArray(value.screens) || !Array.isArray(value.stops))
         throw bad('walkthrough');
-    const { id } = parseRound(value.round), version = safeInt(value.version, 'walkthrough version');
+    const { id, collection } = parseRound(value.round), version = safeInt(value.version, 'walkthrough version');
     if (value.round_id !== id || value.url !== roundUrl(id) || version < 1 || (sent.roundId ?? id) !== id || (sent.version ?? version) !== version)
         throw bad('walkthrough');
     if (value.stops.length !== sent.stops || !value.screens.length || value.screens.length > WALKTHROUGH_LIMITS.pictures || value.screens.length !== (sent.screens ?? value.screens.length))
@@ -212,7 +215,7 @@ function parsePublished(value, sent) {
     const screens = value.screens.map(parseScreen), stops = value.stops.map(parseStopRef);
     if (stops.some((stop, i) => stop.index !== i + 1 || !screens.some(screen => screen.id === stop.screen_id)))
         throw bad('stop');
-    return { round_id: id, version, mode: 'walkthrough', url: roundUrl(id), screens, stops };
+    return { round_id: id, version, mode: 'walkthrough', url: roundUrl(id), ...(collection ? { collection } : {}), screens, stops };
 }
 const recordingFiles = (recordings) => recordings.map(({ stop, mime, bytes }) => ({ field: `audio-${stop}`, mime, bytes }));
 function walkthroughForm(json, files) {
@@ -240,9 +243,11 @@ function parseSummary(value) {
         title: oneLine(optionalStr(value.title, 4096)),
         ...parseMode(value.mode),
         ...parseOrigin(value.origin),
+        ...parseCollection(value.collection),
         status,
         version: positiveInt(value.version),
         approved_version: positiveInt(value.approved_version),
+        ...(Number.isSafeInteger(value.cursor) && value.cursor >= 0 ? { cursor: value.cursor } : {}),
         created_at: epochIso(value.created_at),
         expires_at: epochIso(value.expires_at),
     };
@@ -278,7 +283,7 @@ function parseReceipt(value, key) {
     const at = optionalStr(inner.created_at, 64);
     return { id, created_at: at && /^[\dTZ:.+-]+$/.test(at) ? at : null };
 }
-async function defaultSleep(ms, signal) {
+export async function sleepFor(ms, signal) {
     try {
         await delay(ms, undefined, { signal });
     }
@@ -295,6 +300,7 @@ const REFUSALS = {
     invalid_image: ['usage', 'tac.so could not read a picture. Send PNG or baseline JPEG files; progressive JPEG does not work.'],
     invalid_stop: ['usage', 'tac.so refused a stop. Check its picture, place, text and recording.'],
     unknown_screen: ['usage', 'The round has no such picture. talkandcomment rounds inspect lists the ones it has.'],
+    invalid_collection: ['usage', COLLECTION_RULE],
 };
 const cancelled = () => new AgentKitError('timeout', 'The request was cancelled.');
 function eitherSignal(a, b) {
@@ -329,8 +335,10 @@ export class EdgeClient {
         this.apiKey = options.apiKey;
         this.baseUrl = resolveBaseUrl(options.baseUrl, options.allowLocal);
         this.edgeUrl = resolveEdgeUrl(options.edgeUrl, options.allowLocal);
+        if (options.label !== undefined)
+            assertLabel(options.label);
         this.now = options.now ?? Date.now;
-        this.sleep = options.sleep ?? defaultSleep;
+        this.sleep = options.sleep ?? sleepFor;
     }
     http(maxBytes, signal) {
         return { fetch: this.options.fetch, timeoutMs: this.options.timeoutMs ?? 15_000, maxBytes, signal: eitherSignal(this.options.signal, signal), debug: this.options.debug };
@@ -351,9 +359,9 @@ export class EdgeClient {
         if (result.status === 403)
             throw new AgentKitError('forbidden', 'This account cannot use the Agent Kit.', 403);
         if (result.status === 429)
-            throw new AgentKitError('unavailable', 'Too many key exchanges; retry later.', 429);
+            throw new AgentKitError('unavailable', 'Too many key exchanges; retry later.', 429, result.retryAfter);
         if (result.status >= 500)
-            throw new AgentKitError('unavailable', `${origin} cannot check agent keys right now (${result.status}).`, result.status);
+            throw new AgentKitError('unavailable', `${origin} cannot check agent keys right now (${result.status}).`, result.status, result.retryAfter);
         if (result.status !== 200)
             throw new AgentKitError('upstream', `${origin} answered the key exchange with ${result.status}.`, result.status);
         const body = parseJsonBody(result, origin);
@@ -377,6 +385,7 @@ export class EdgeClient {
             headers: {
                 Authorization: `Bearer ${token}`,
                 Accept: 'application/json',
+                ...(this.options.label === undefined ? {} : { 'X-TAC-Agent-Label': this.options.label }),
                 ...(payload === undefined || form ? {} : { 'Content-Type': 'application/json' }),
                 ...headers,
             },
@@ -420,11 +429,11 @@ export class EdgeClient {
         if (s === 409 || s === 410)
             return new AgentKitError('round_closed', `The round no longer accepts this action${suffix}.`, s);
         if (s === 429)
-            return new AgentKitError('unavailable', 'tac.so is rate limiting this key; retry later.', s);
+            return new AgentKitError('unavailable', 'tac.so is rate limiting this key; retry later.', s, result.retryAfter);
         if (s === 400 || s === 413 || s === 422)
             return new AgentKitError('usage', `tac.so rejected the request${suffix}.`, s);
         if (s >= 500)
-            return new AgentKitError('unavailable', `tac.so is unavailable (${s}).`, s);
+            return new AgentKitError('unavailable', `tac.so is unavailable (${s}).`, s, result.retryAfter);
         return new AgentKitError('upstream', `tac.so answered ${s}${suffix}.`, s);
     }
     json(result) {
@@ -433,11 +442,13 @@ export class EdgeClient {
     async identity() {
         return parseIdentity(await this.edgeToken());
     }
-    async rounds(signal) {
-        const value = this.json(await this.edge('GET', EDGE_PATHS.rounds, undefined, signal));
+    async rounds(collection, signal) {
+        const path = collection === undefined ? EDGE_PATHS.rounds : EDGE_PATHS.collection(assertCollection(collection));
+        const value = this.json(await this.edge('GET', path, undefined, signal));
         if (!isRecord(value) || !Array.isArray(value.rounds) || value.rounds.length > 200)
             throw bad('round list');
-        return value.rounds.map(parseSummary);
+        const rounds = value.rounds.map(parseSummary);
+        return collection === undefined ? rounds : rounds.filter(round => round.collection === collection);
     }
     async roundDetail(roundId, signal) {
         assertRoundId(roundId);
@@ -468,9 +479,9 @@ export class EdgeClient {
             throw bad('engine pass');
         return { pass_id: id, version, engine_id, findings: findings.map(({ id, ref, rank }) => ({ id, ref, rank })), replayed: result.status === 200 };
     }
-    async capture(pageUrl, title, signal, { walkthrough = false } = {}) {
+    async capture(pageUrl, title, signal, { walkthrough = false, collection } = {}) {
         const url = checkCaptureTarget(pageUrl, this.options.allowLocal);
-        const body = { url, ...(title === undefined ? {} : { title: boundedText(title, LIMITS.title, 'The title') }), ...(walkthrough ? { walkthrough } : {}) };
+        const body = { url, ...(title === undefined ? {} : { title: boundedText(title, LIMITS.title, 'The title') }), ...(walkthrough ? { walkthrough } : {}), ...(collection === undefined ? {} : { collection: assertCollection(collection) }) };
         const value = this.json(await this.edge('POST', EDGE_PATHS.rounds, body, signal));
         const round = parseRound(isRecord(value) ? value.round : undefined);
         if (walkthrough && round.origin !== 'agent_walkthrough')
@@ -488,10 +499,10 @@ export class EdgeClient {
             throw new AgentKitError('too_large', `The walkthrough is too large for tac.so. A picture can have ${mib(pictureBytes)}, a recording ${mib(recordingBytes)}, and all of them ${mib(totalBytes)} together. A picture with very many pixels, like a long page, is refused too.`, 413);
         }
     }
-    async publishWalkthrough({ title, url, screens, stops, recordings = [] }, signal) {
+    async publishWalkthrough({ title, url, collection, screens, stops, recordings = [] }, signal) {
         const json = JSON.stringify({
             ...(title === undefined ? {} : { title: boundedText(title, LIMITS.title, 'The title') }), ...(url === undefined ? {} : { url: checkCaptureTarget(url) }),
-            screens: screens.map(({ name, device }) => ({ name, device })), stops,
+            ...(collection === undefined ? {} : { collection: assertCollection(collection) }), screens: screens.map(({ name, device }) => ({ name, device })), stops,
         });
         const files = [...screens.map(({ mime, bytes }, i) => ({ field: `screen-${i + 1}`, mime, bytes })), ...recordingFiles(recordings)], hash = createHash('sha256').update(json);
         for (const { field, mime, bytes } of files)
@@ -503,10 +514,10 @@ export class EdgeClient {
         const body = { expected_version: version, stops };
         return this.publish(EDGE_PATHS.stops(roundId), recordings.length ? walkthroughForm(JSON.stringify(body), recordingFiles(recordings)) : body, { stops: stops.length, roundId, version }, signal);
     }
-    async captureWalkthrough(pageUrl, { title, stops, recordings, timeoutMs, signal }) {
+    async captureWalkthrough(pageUrl, { title, collection, stops, recordings, timeoutMs, signal }) {
         const deadline = this.now() + timeoutMs;
         const either = eitherSignal(this.options.signal, signal);
-        const round = await this.capture(pageUrl, title, signal, { walkthrough: true });
+        const round = await this.capture(pageUrl, title, signal, { walkthrough: true, collection });
         try {
             for (;;) {
                 const { round: { version = 1, snapshot }, screens } = await this.roundDetail(round.id, signal);
@@ -555,14 +566,17 @@ export class EdgeClient {
             throw bad('feedback round');
         return page;
     }
-    async pull(roundId, after = 0, signal) {
-        const all = await this.feedback(roundId, after, signal);
-        for (let pages = 1; all.has_more && pages < PULL_MAX_PAGES; pages++) {
+    async pull(roundId, after = 0, signal, { maxPages = PULL_MAX_PAGES, fits = () => true } = {}) {
+        let all = await this.feedback(roundId, after, signal);
+        let room = fits(all);
+        for (let pages = 1; room && all.has_more && pages < maxPages; pages++) {
             const next = await this.feedback(roundId, all.cursor, signal);
             if (next.cursor <= all.cursor)
                 throw bad('cursor');
-            const submissions = [...all.submissions, ...next.submissions];
-            Object.assign(all, next, { submissions });
+            const longer = { ...all, ...next, submissions: [...all.submissions, ...next.submissions] };
+            room = fits(longer);
+            if (room)
+                all = longer;
         }
         return all;
     }

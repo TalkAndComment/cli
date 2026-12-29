@@ -38,11 +38,13 @@ const EXIT_BY_CODE = {
 export class AgentKitError extends Error {
     code;
     status;
+    retryAfter;
     exitCode;
-    constructor(code, message, status) {
+    constructor(code, message, status, retryAfter) {
         super(message);
         this.code = code;
         this.status = status;
+        this.retryAfter = retryAfter;
         this.name = 'AgentKitError';
         this.exitCode = EXIT_BY_CODE[code];
     }

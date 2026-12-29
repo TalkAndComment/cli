@@ -4,6 +4,7 @@ import { Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { runCli } from './cli.js';
 import { fileCredentials } from './credentials.js';
+import { runCommand } from './watch.js';
 const controller = new AbortController();
 process.once('SIGINT', () => controller.abort());
 process.once('SIGTERM', () => controller.abort());
@@ -50,6 +51,7 @@ process.exitCode = await runCli(process.argv.slice(2), {
     signal: controller.signal,
     credentials: fileCredentials(process.env),
     readSecret,
+    run: runCommand,
     ...(process.stdin.isTTY && process.stderr.isTTY ? { ask } : {}),
     node: { version: process.versions.node, path: process.execPath, script: fileURLToPath(import.meta.url) },
 });

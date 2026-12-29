@@ -89,6 +89,14 @@ export function assertRoundId(value) {
         throw new AgentKitError('usage', 'A round id is 8-64 letters, digits, "-" or "_".');
     return value;
 }
+export const COLLECTION = /^[a-z0-9][a-z0-9-]{0,47}$/;
+export const COLLECTION_RULE = 'A collection is 1 to 48 lowercase letters, digits and hyphens, starting with a letter or digit, like client-site. "unassigned" is taken.';
+export const isCollection = (value) => typeof value === 'string' && COLLECTION.test(value) && value !== 'unassigned';
+export function assertCollection(value) {
+    if (!isCollection(value))
+        throw new AgentKitError('usage', COLLECTION_RULE);
+    return value;
+}
 function ipv4Blocked(octets) {
     const [a = 0, b = 0, c = 0] = octets;
     return (a === 0 || a === 10 || a === 127 || a >= 224 ||

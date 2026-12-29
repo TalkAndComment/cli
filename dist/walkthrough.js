@@ -5,7 +5,7 @@ import { parseGeometry } from './artifact.js';
 import { PIN_INPUT, REGION_INPUT, text } from './engine.js';
 import { AgentKitError } from './errors.js';
 import { isRecord } from './http.js';
-import { ROUND_ID } from './url-policy.js';
+import { assertCollection, ROUND_ID } from './url-policy.js';
 const MIB = 1024 * 1024;
 export const WALKTHROUGH_LIMITS = {
     stops: 20, text: 1000, pictures: 4, pictureBytes: 10 * MIB, totalBytes: 16 * MIB, recordingBytes: 2 * MIB, recordingMs: 60_000, minRecordingMs: 100, name: 40, stopsFileBytes: 256 * 1024,
@@ -154,31 +154,35 @@ async function readFiles(images, drafts, names) {
     }
     return { screens, stops, recordings };
 }
-export async function planWalkthrough({ images, url, round, title, stops: input }, names) {
+export async function planWalkthrough({ images, url, round, title, collection, stops: input }, names) {
     if ([images, url, round].filter(each => each !== undefined).length !== 1)
         throw usage(`A walkthrough takes exactly one of ${names.images}, ${names.url} and ${names.round}.`);
     if (images && (images.length < 1 || images.length > WALKTHROUGH_LIMITS.pictures))
         throw usage(`${names.images} takes 1 to ${WALKTHROUGH_LIMITS.pictures} pictures.`);
     if (round !== undefined && title !== undefined)
         throw usage(`${names.title} is for a new walkthrough. This round has its title already.`);
+    if (round !== undefined && collection !== undefined)
+        throw usage(`${names.collection} is for a new walkthrough. This round has its collection already.`);
+    if (collection !== undefined)
+        assertCollection(collection);
     if (input === undefined && url === undefined)
         throw usage(`${names.stops} is missing. Only ${names.url} works without it.`);
     const drafts = input === undefined ? undefined : readStops(input, images ? { screens: images.length, ids: false } : url === undefined ? {} : { screens: CAPTURED_PICTURES, ids: false });
     const { screens, stops, recordings } = await readFiles(images ?? [], drafts ?? [], names);
     return {
         source: url !== undefined ? { kind: 'url', url } : round !== undefined ? { kind: 'round', round } : { kind: 'images', screens },
-        ...(title === undefined ? {} : { title }), ...(drafts ? { stops } : {}), recordings,
+        ...(title === undefined ? {} : { title }), ...(collection === undefined ? {} : { collection }), ...(drafts ? { stops } : {}), recordings,
     };
 }
-export async function sendWalkthrough(edge, { source, title, stops, recordings }, { timeoutMs, signal }) {
+export async function sendWalkthrough(edge, { source, title, collection, stops, recordings }, { timeoutMs, signal }) {
     if (source.kind === 'url') {
         const { round, published } = stops
-            ? await edge.captureWalkthrough(source.url, { title, stops, recordings, timeoutMs, signal })
-            : { round: await edge.capture(source.url, title, signal, { walkthrough: true }), published: undefined };
-        return published ? { status: 'published', ...published } : { status: 'capturing', round_id: round.id, version: round.version ?? 1, mode: 'walkthrough', url: round.url };
+            ? await edge.captureWalkthrough(source.url, { title, collection, stops, recordings, timeoutMs, signal })
+            : { round: await edge.capture(source.url, title, signal, { walkthrough: true, collection }), published: undefined };
+        return published ? { status: 'published', ...published } : { status: 'capturing', round_id: round.id, version: round.version ?? 1, mode: 'walkthrough', url: round.url, ...(round.collection ? { collection: round.collection } : {}) };
     }
     if (source.kind === 'images')
-        return { status: 'published', ...await edge.publishWalkthrough({ title, screens: source.screens, stops: stops ?? [], recordings }, signal) };
+        return { status: 'published', ...await edge.publishWalkthrough({ title, collection, screens: source.screens, stops: stops ?? [], recordings }, signal) };
     const { round } = await edge.roundDetail(source.round, signal);
     return { status: 'published', ...await edge.addStops(round.id, round.version ?? 1, stops ?? [], recordings, signal) };
 }
