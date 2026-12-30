@@ -84,8 +84,8 @@ export function readEnginePass(input, { from, engine, name }) {
 const words = (description, maxLength = ENGINE_LIMITS.line) => ({ type: 'string', description, minLength: 1, maxLength });
 const fraction = { type: 'number', minimum: 0, maximum: 1 };
 const point = { type: 'object', properties: { x: fraction, y: fraction }, required: ['x', 'y'], additionalProperties: false };
-export const REGION_INPUT = { type: 'object', properties: { kind: { const: 'region' }, x: fraction, y: fraction, width: fraction, height: fraction }, required: ['kind', 'x', 'y', 'width', 'height'], additionalProperties: false };
-export const PIN_INPUT = { type: 'object', properties: { kind: { const: 'pin' }, point }, required: ['kind', 'point'], additionalProperties: false };
+export const REGION_INPUT = { type: 'object', properties: { kind: { type: 'string', enum: ['region'] }, x: fraction, y: fraction, width: fraction, height: fraction }, required: ['kind', 'x', 'y', 'width', 'height'], additionalProperties: false };
+export const PIN_INPUT = { type: 'object', properties: { kind: { type: 'string', enum: ['pin'] }, point }, required: ['kind', 'point'], additionalProperties: false };
 export const FINDINGS_INPUT = {
     type: 'array', minItems: 1, maxItems: ENGINE_LIMITS.findings, description: 'Most important first. Leave the rest out.',
     items: {
@@ -95,12 +95,19 @@ export const FINDINGS_INPUT = {
             rank: { type: 'integer', minimum: 1, maximum: ENGINE_LIMITS.findings, description: 'Its place in the list. Left out, the order of the list counts.' },
             screen_id: words('Id of the screen it is about, from tac_get_round_screens.', 64),
             geometry: {
-                description: 'Where on the screen, as fractions of its width and height from the top left.',
-                oneOf: [
-                    REGION_INPUT,
-                    PIN_INPUT,
-                    { type: 'object', properties: { kind: { const: 'drawing' }, points: { type: 'array', items: point, minItems: 2, maxItems: ENGINE_LIMITS.points } }, required: ['kind', 'points'], additionalProperties: false },
-                ],
+                type: 'object',
+                description: 'Where on the screen, as fractions of its width and height from the top left. Use kind "region" (x, y, width, height), "pin" (point { x, y }), or "drawing" (points [{ x, y }, ...]).',
+                required: ['kind'],
+                additionalProperties: false,
+                properties: {
+                    kind: { type: 'string', enum: ['region', 'pin', 'drawing'] },
+                    x: fraction,
+                    y: fraction,
+                    width: fraction,
+                    height: fraction,
+                    point,
+                    points: { type: 'array', items: point, minItems: 2, maxItems: ENGINE_LIMITS.points },
+                },
             },
             priority: { type: 'string', enum: PRIORITIES },
             label: { type: 'string', enum: EVIDENCE_LABELS, description: 'How you know. observed-live only for what you saw on these screens; agent-inference for reasoning you have not checked.' },

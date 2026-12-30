@@ -6,10 +6,13 @@ const NOTE_HOSTS = {
     'www.talkandcomment.com': PRODUCTION_BASE_URL,
     'tac.im': PRODUCTION_BASE_URL,
     'www.tac.im': PRODUCTION_BASE_URL,
+    'tac.so': PRODUCTION_BASE_URL,
+    'www.tac.so': PRODUCTION_BASE_URL,
 };
 export const NOTE_UID = /^[A-Za-z0-9_-]{6,64}$/;
 export const ROUND_ID = /^[A-Za-z0-9_-]{8,64}$/;
 const NOTE_PATH = /^\/p\/([A-Za-z0-9_-]{6,64})(?:\.(?:json|md))?\/?$/;
+const SHORT_NOTE_PATH = /^\/s\/([A-Za-z0-9_-]{6,64})\/?$/;
 const MAX_URL_CHARS = 2048;
 const unsafe = (message) => new AgentKitError('unsafe_url', message);
 function parseUrl(input, what) {
@@ -70,18 +73,19 @@ export function parseNoteRef(input, baseUrl, allowLocal = false) {
     const url = parseUrl(trimmed, 'The note link');
     if (url.username || url.password)
         throw unsafe('The note link must not carry credentials.');
-    const match = NOTE_PATH.exec(url.pathname);
+    const host = hostOf(url);
+    const isShortHost = host === 'tac.so' || host === 'www.tac.so';
+    const match = (isShortHost ? SHORT_NOTE_PATH : NOTE_PATH).exec(url.pathname);
     const local = localOrigin(url, allowLocal);
     if (local && local === baseUrl && match?.[1])
         return { uid: match[1], origin: local };
     if (url.protocol !== 'https:' && url.protocol !== 'http:')
         throw unsafe('The note link must be an https URL.');
-    const host = hostOf(url);
     const origin = Object.hasOwn(NOTE_HOSTS, host) ? NOTE_HOSTS[host] : undefined;
     if (!origin || url.port)
-        throw unsafe('The note link must be on talkandcomment.com or tac.im.');
+        throw unsafe('The note link must be on talkandcomment.com, tac.im, or tac.so.');
     if (!match?.[1])
-        throw unsafe('The note link must look like https://talkandcomment.com/p/<id>.');
+        throw unsafe(isShortHost ? 'The note link must look like https://tac.so/s/<id>.' : 'The note link must look like https://talkandcomment.com/p/<id>.');
     return { uid: match[1], origin };
 }
 export function assertRoundId(value) {

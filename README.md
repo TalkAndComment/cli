@@ -20,14 +20,20 @@ npm install -g @talkandcomment/cli
 talkandcomment --help
 ```
 
+Prefer a shorter command for `tac.so`? Install the single-bin `tacso` package instead (same CLI, never collides with `/usr/bin/tac`):
+
+```bash
+npm install -g tacso
+tacso --help
+```
+
 Or run it without installing:
 
 ```bash
 npx -y @talkandcomment/cli read https://talkandcomment.com/p/<id>
 ```
 
-The package installs one command, `talkandcomment`, which is also a local (stdio) MCP server. It has no
-dependencies.
+`@talkandcomment/cli` installs one command, `talkandcomment` (and `tacso` installs `tacso`). Both run the same CLI and local (stdio) MCP server, with zero dependencies.
 
 ## Read a voice note
 
@@ -94,14 +100,35 @@ The `| sh` lines are for macOS and Linux. Cursor and OMP share this shape:
 
 `tac_read_note` works right away. The other tools need the key from the next section.
 
+### Ambient visual approval hooks (`setup --hooks`)
+
+Want your coding agent to remind you to review UI changes on `tac.so` (or surface waiting owner feedback at session start) without getting in the way of backend work?
+
+```bash
+talkandcomment setup claude --hooks                                 # PostToolUse + Stop + SessionStart JSON
+talkandcomment setup cursor --hooks                                 # .cursor/hooks.json
+talkandcomment setup codex --hooks                                  # ~/.codex/config.toml notify line (--diff-git)
+talkandcomment setup omp --hooks                                    # OMP extension snippet
+talkandcomment setup antigravity --hooks                            # Antigravity visual gate rule
+talkandcomment setup claude --hooks --mode auto-watch --collection client-site
+```
+
+How the hooks work (`hook mark`, `hook stop`, `hook inbox`):
+
+- **Fast & silent on non-UI turns:** `hook mark` tracks web UI files (`*.{css,scss,sass,less,tsx,jsx,vue,svelte,astro,html,mdx}`, `tailwind.config.*`, `app/**/page.*`, `components/**`) and Apple UI files (`Views/`, `Screens/`, `Components/` `*.swift`, `*.xcassets/**`, `*.storyboard`), excluding tests, `dist`, `.next` and `node_modules`. Non-UI edits exit `0` immediately with zero disk or network calls.
+- **Safe default (`--mode prompt`):** Never blocks, never makes network calls, and never auto-uploads screenshots. Once dirty UI files exist and the cooldown (default `300` seconds) has elapsed, `hook stop` clears the dirty list and prints a single-line prompt asking if you want a `tac.so` walkthrough (`tac_publish_walkthrough`) or screenshot (`tacso screenshot <file>`) before closing.
+- **Feedback inbox & auto-watch (`hook inbox`, `--mode auto-watch`):** Runs one-shot `watchCollection` with persisted `0600` state under `$XDG_STATE_HOME/talkandcomment/hooks/`, makes zero `"Pulled by"` stamps when idle, and prints only newly arrived feedback wrapped in `<<<untrusted>>>` markers.
+- **Instant opt-out:** All `hook` commands exit `0` immediately when `CI` is set or `TAC_NO_HOOKS=1`.
+
 ## Review rounds (Pro, private alpha)
 
-A round is one public web page, captured on desktop and phone, with one link on `tac.so`. You add notes
+A round is one public web page or private screenshot, with one link on [tac.so](https://tac.so). You add notes
 to it, or send your client a guest link: they type a name, pin a spot on the picture, write or record a
 note, and approve, without an account. Your agent pulls the notes with their voice transcripts and
 positions. You ship the fix, and the updated page becomes version 2 on the same link.
 
-Create a personal agent key (`tac_pk_...`) under "Agent Kit keys" in your Talk & Comment settings, then:
+Create a personal agent key (`tac_pk_...`) under "Agent Kit keys" in your Talk & Comment account settings
+(the same account used on [tac.so](https://tac.so)), then:
 
 ```bash
 talkandcomment login     # paste the key once; it is checked, then saved in a file only you can read
@@ -245,6 +272,18 @@ Only you can open the link until you share it, and an agent cannot share it. If 
 to act on your notes only, and to report what your guests say to you first. Stops stay as they are once they are
 published: to change them, publish another walkthrough.
 
+### Upload a single screenshot
+
+For a quick feedback round on one local PNG or baseline JPEG (up to 10 MiB) without writing stops:
+
+```bash
+talkandcomment screenshot ./checkout.png --title "Checkout spacing" --collection client-site --note "Check button alignment"
+# or with the short package:
+tacso screenshot ./checkout.png --url https://example.com --voice ./note.m4a --json
+```
+
+Returns `{ id, url }` with `--json` or prints `https://tac.so/r/<id>`. Symlinks, folders, pipes, oversized files and non-PNG/JPEG bytes are refused before any network request. A deterministic SHA-256 `Idempotency-Key` prevents duplicate rounds on retries.
+
 ## Let a review engine look first
 
 A review engine is any program or agent skill that looks at the pictures of a round and says what it
@@ -301,19 +340,23 @@ set while nobody has decided on or answered the first; after that, capture a new
 | Tool                       | What it does                                                                                       |
 | -------------------------- | -------------------------------------------------------------------------------------------------- |
 | `tac_read_note`            | Reads a public voice note. No key needed                                                           |
-| `tac_list_rounds`          | Your rounds, open first, or only those of one `collection`                                         |
-| `tac_pull_round`           | Every note on a round, with transcripts and positions, and the findings you accepted               |
-| `tac_pull_collection`      | The same for all open rounds of a `collection`, or with `latest` only for the newest               |
-| `tac_recapture_page`       | Captures the deployed fix as the next version on the same link                                     |
-| `tac_post_response`        | Tells reviewers what changed; `addressed` marks the feedback handled                               |
-| `tac_wait_review`          | Waits for new notes or approval, 45 s by default and 300 s at most; returns a `cursor` to continue |
 | `tac_capture_page`         | Opens a round on a public page                                                                     |
 | `tac_publish_walkthrough`  | Shows you the agent's work: numbered stops on its own screenshots or a captured page               |
+| `tac_screenshot`           | Uploads one local PNG or baseline JPEG screenshot (up to 10 MiB) to open a private feedback round  |
 | `tac_ask_human`            | Posts a question on a round                                                                        |
+| `tac_list_rounds`          | Your rounds, open first, or only those of one `collection`                                         |
+| `tac_list_collections`     | Lists your project collections (including empty ones when supported), sorted alphabetically        |
+| `tac_pull_round`           | Every note on a round, with transcripts and positions, and the findings you accepted               |
+| `tac_pull_collection`      | The same for all open rounds of a `collection`, or with `latest` only for the newest               |
 | `tac_get_round_screens`    | Shows the agent a round's pictures, up to 4 and 4 MiB together, and the findings already there     |
 | `tac_post_engine_findings` | Posts a review engine's findings on the version it looked at                                       |
+| `tac_recapture_page`       | Captures the deployed fix as the next version on the same link                                     |
+| `tac_wait_review`          | Waits for new notes or approval, 45 s by default and 300 s at most; returns a `cursor` to continue |
+| `tac_post_response`        | Tells reviewers what changed; `addressed` marks the feedback handled                               |
+| `tac_watch_collection`     | Watches a collection without stamping "Pulled by" on idle polls; returns watermarks to resume      |
+| `tac_doctor`               | Checks Node, personal key presence (no secrets), plan, alpha seat, and tac.so connectivity         |
 
-`tac_capture_page` and `tac_publish_walkthrough` take a `collection` too. Failures are `isError` results
+`tac_capture_page`, `tac_publish_walkthrough` and `tac_screenshot` take a `collection` too. Failures are `isError` results
 carrying `{ error: { code, message, exit_code } }`.
 
 ## Other people's words are untrusted input

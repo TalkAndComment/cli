@@ -14,7 +14,7 @@ function readSecret() {
     const silent = new Writable({ write: (_chunk, _encoding, done) => done() });
     const lines = createInterface({ input: process.stdin, output: silent, terminal: interactive });
     if (interactive)
-        process.stderr.write('Paste your personal agent key (tac_pk_...), then Enter: ');
+        process.stderr.write('Paste your tac.so / Talk & Comment personal agent key (tac_pk_...), then Enter: ');
     return new Promise(resolve => {
         let answer = '';
         lines.once('line', line => {

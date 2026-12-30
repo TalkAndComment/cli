@@ -38,13 +38,19 @@ export async function doctor(options, key, nodeVersion) {
         try {
             const who = await client.identity();
             const plan = `${planName(who.tier)}, ${roundsText(who.rounds_active)}`;
-            if (!who.agent_kit)
+            if (!who.agent_kit && !who.alpha) {
+                checks.push(fail('account', new AgentKitError('forbidden', `${plan}. Agent Kit needs Pro (https://talkandcomment.com/pricing) and a tac.so alpha seat (run: talkandcomment queue join or https://tac.so/queue).`)));
+            }
+            else if (!who.agent_kit) {
                 checks.push(fail('account', new AgentKitError('forbidden', `${plan}. Agent Kit needs Pro: https://talkandcomment.com/pricing`)));
-            else if (!who.alpha)
-                checks.push(fail('account', new AgentKitError('forbidden', `${plan}. This account has no seat in the tac.so private alpha.`)));
-            else
+            }
+            else if (!who.alpha) {
+                checks.push(fail('account', new AgentKitError('forbidden', `${plan}. This account has no seat in the tac.so private alpha. Join the line: talkandcomment queue join (or https://tac.so/queue).`)));
+            }
+            else {
                 checks.push(pass('account', plan));
-            admitted = who.agent_kit;
+            }
+            admitted = who.agent_kit && who.alpha;
         }
         catch (error) {
             checks.push(fail('account', error));

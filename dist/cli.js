@@ -7,46 +7,53 @@ import { doctor, planName, roundsText } from './doctor.js';
 import { EdgeClient, LIMITS, PERSONAL_KEY } from './edge-client.js';
 import { ENGINE_LIMITS, ENGINE_SCHEMA, readEnginePass } from './engine.js';
 import { AgentKitError, asAgentKitError, EXIT } from './errors.js';
+import { detectHookClient, evaluateStopPrompt, HOOK_CLIENTS, HOOK_LIMITS, HOOK_MODES, hooksDisabled, hookWatchStatePath, markUiFiles, parseCodexNotifyPayload, parseHookMode } from './hooks.js';
 import { agentLabel } from './label.js';
 import { serveMcp } from './mcp/server.js';
 import { joinQueue, QUEUE_AGENTS, queueAgent, runningAgent, ticketText } from './queue.js';
 import { readNote } from './read.js';
 import { redact } from './redact.js';
-import { launchFor, MCP_CLIENTS, setupText } from './setup.js';
+import { planScreenshot } from './screenshot.js';
+import { asHookClient, launchFor, MCP_CLIENTS, setupHooksConfig, setupHooksNote, setupHooksText, setupNote, setupText } from './setup.js';
 import { fence, plainText, safeJson } from './untrusted.js';
 import { assertCollection, resolveBaseUrl, resolveEdgeUrl } from './url-policy.js';
 import { VERSION } from './version.js';
 import { planWalkthrough, sendWalkthrough, WALKTHROUGH_LIMITS } from './walkthrough.js';
-import { LISTED_ROUNDS, WATCH, watchCollection } from './watch.js';
+import { LISTED_ROUNDS, readWatchState, WATCH, watchCollection, writeWatchState } from './watch.js';
 export const WAIT_DEFAULTS = { timeoutMs: 10 * 60_000, maxTimeoutMs: 60 * 60_000, intervalMs: 5_000, minIntervalMs: 1_000, maxIntervalMs: 60_000 };
 const CAPTURE_WAIT = { timeoutMs: 180_000, maxTimeoutMs: 600_000 };
 const GLOBAL_FLAGS = ['json', 'allow-local', 'help', 'version', 'debug'];
-const BOOLEAN_FLAGS = { json: true, 'allow-local': true, help: true, version: true, debug: true, replace: true, latest: true, once: true };
+const BOOLEAN_FLAGS = { json: true, 'allow-local': true, help: true, version: true, debug: true, replace: true, latest: true, once: true, raw: true, hooks: true, 'diff-git': true };
 const VALUE_FLAGS = {
     format: true, title: true, prompt: true, choice: true, timeout: true, interval: true, after: true, summary: true, status: true, from: true,
     'download-screens': true, engine: true, name: true, file: true, image: true, url: true, round: true, stops: true, email: true, agent: true, site: true, ref: true, handle: true,
-    collection: true, label: true, exec: true,
+    collection: true, label: true, exec: true, state: true, note: true, voice: true, mode: true, cooldown: true, client: true,
 };
 const COMMAND_FLAGS = {
     read: ['format'],
     capture: ['title', 'collection'],
+    screenshot: ['title', 'url', 'collection', 'note', 'voice'],
     recapture: ['from'],
     ask: ['prompt', 'choice', 'from'],
     wait: ['timeout', 'interval', 'after', 'label'],
     respond: ['summary', 'status', 'from'],
     'rounds list': ['collection'],
+    'rounds collections': [],
     'rounds pull': ['after', 'collection', 'latest', 'label'],
-    'rounds watch': ['collection', 'interval', 'once', 'exec', 'label'],
+    'rounds watch': ['collection', 'interval', 'once', 'exec', 'label', 'state'],
     'rounds inspect': ['download-screens', 'label'],
     'rounds reply': ['summary', 'status', 'from'],
     'engine push': ['from', 'engine', 'name', 'file', 'replace'],
     'walkthrough create': ['title', 'image', 'url', 'round', 'stops', 'timeout', 'collection'],
     'queue join': ['email', 'agent', 'site', 'ref', 'handle'],
+    'hook mark': ['file'],
+    'hook stop': ['mode', 'collection', 'cooldown', 'diff-git', 'client', 'state', 'label'],
+    'hook inbox': ['collection', 'state', 'label'],
     login: [],
     logout: [],
     whoami: [],
     doctor: [],
-    setup: [],
+    setup: ['raw', 'hooks', 'mode', 'collection'],
     mcp: [],
 };
 const HELP = {
@@ -57,22 +64,25 @@ Usage: talkandcomment <command> [options]
 No key needed:
   read <url-or-uid>              Read a public voice note (talkandcomment.com/p/<id> or tac.im/p/<id>)
   queue join                     Take a place in line for the tac.so alpha; the proof skips up to half of it
-  setup <client>                 Print the MCP setup for ${MCP_CLIENTS.join(', ')}
+  setup <client> [--hooks]       Print MCP setup for ${MCP_CLIENTS.join(', ')}, or agent hooks with --hooks
+  hook mark|stop|inbox           Ambient visual approval gate hooks for coding agents
   mcp                            Serve everything here as MCP tools over stdio
 
 Your key (Pro, with a seat in the private alpha):
-  login                          Save your personal agent key on this computer
+  login                          Save your personal agent key for tac.so / Talk & Comment on this computer
   doctor                         Check the key, the plan and the connection to tac.so
   whoami, logout                 Show the account behind the key; delete the saved key
 
 Review rounds (Pro, with a seat in the private alpha):
   rounds list                    List your open and closed rounds
+  rounds collections             List your project collections
   rounds pull <round>            Print every note on a round, ready to hand to an agent
   rounds pull --collection ..    Print every note on the open rounds of a collection
   rounds watch --collection ..   Keep looking, and print or run a command on each new note or approval
   rounds inspect <round>         Show a round's screens, save them, and list review findings
   engine push <round> --from ..  Post a review engine's findings; you accept or dismiss each one
   walkthrough create             Put numbered stops on pictures of your work; its owner answers by voice
+  screenshot <file>              Upload one PNG or baseline JPEG screenshot to open a private tac.so round
   rounds reply <round>           Tell reviewers what changed; marks the feedback addressed
   capture <url>                  Capture a public page and open a round
   recapture <round> --from <n>   Capture the updated page as the next version on the same link
@@ -93,6 +103,7 @@ Environment:
   TAC_API_KEY    tac_pk_ personal agent key (Pro). Wins over the key saved by login; never printed.
   TAC_AGENT_LABEL  What the owner of a round sees when you fetch it: "Pulled by <label>". Up to 48 characters.
                  Without it, the name of the coding agent this runs in, or "Agent Kit". --label wins over it.
+  TAC_NO_HOOKS   Set to 1 to disable all hook commands immediately (also disabled automatically when CI is set).
 
 Exit codes: 0 ok, 1 failure, 2 usage, 3 auth, 4 unsafe URL, 5 upstream, 6 wait or capture timed out,
             7 agent offline, 8 round closed, moved to a newer version, or already reviewed by the engine`,
@@ -104,6 +115,11 @@ transcript. Only TAC note links are accepted; the request always goes to a TAC o
 
 Queues a capture of a public http(s) page on tac.so and opens a review round.
 Prints the round id and its link. --collection files the round under a project, like client-site.`,
+    screenshot: `Usage: talkandcomment screenshot <file> [--title <text>] [--url <https-url>] [--collection <slug>] [--note <text>] [--voice <audio-file>] [--json]
+
+Uploads one local PNG or baseline JPEG screenshot (up to 10 MiB) to open a private tac.so feedback round.
+Links, folders, pipes and oversized files are refused before any network request.
+Prints the round link (or { id, url } with --json).`,
     recapture: `Usage: talkandcomment recapture <round_id> --from <version> [--json]
 
 Queues a new capture of the same public URL on the same private review link.
@@ -119,13 +135,16 @@ Exit 0 feedback/approved, 6 timed out, 7 agent offline, 5 capture failed, 8 roun
     respond: `Usage: talkandcomment respond <round_id> --summary <text> [--status addressed|needs_info|declined] [--from <version>] [--json]
 
 Writes the agent's receipt (what changed, what is next) back to the round.`,
-    rounds: `Usage: talkandcomment rounds list | pull <round> | pull --collection <slug> | watch --collection <slug> | inspect <round> | reply <round> --summary <text>
+    rounds: `Usage: talkandcomment rounds list | collections | pull <round> | pull --collection <slug> | watch --collection <slug> | inspect <round> | reply <round> --summary <text>
 
 See talkandcomment rounds <command> --help.`,
     'rounds list': `Usage: talkandcomment rounds list [--collection <slug>] [--json]
 
 Lists up to 100 unexpired rounds, open first, with their status, [collection] and review link.
 --collection lists only the rounds of that collection.`,
+    'rounds collections': `Usage: talkandcomment rounds collections [--json]
+
+Lists your project collections, including empty ones when supported by tac.so, sorted alphabetically.`,
     'rounds pull': `Usage: talkandcomment rounds pull <round> [--after <cursor>] [--label <name>] [--json]
        talkandcomment rounds pull --collection <slug> [--latest] [--label <name>] [--json]
 
@@ -138,7 +157,7 @@ markers because other people wrote it. Pass the printed cursor as --after to get
 What does not fit is listed at the end, with the command that gets it. --latest takes only the newest one.
 
 The round's owner sees "Pulled by <label>" and when. --label sets the name, and so does TAC_AGENT_LABEL.`,
-    'rounds watch': `Usage: talkandcomment rounds watch --collection <slug> [--interval <seconds>] [--once] [--exec <command>] [--label <name>] [--json]
+    'rounds watch': `Usage: talkandcomment rounds watch --collection <slug> [--interval <seconds>] [--once] [--state <path>] [--exec <command>] [--label <name>] [--json]
 
 Looks at a collection until you stop it, and speaks up only when a round gets a new note, a new version or an
 approval. It prints what rounds pull would, for the new part alone and between the same markers. What was there
@@ -146,8 +165,10 @@ before it started is not repeated: read that with rounds pull --collection first
 
   --interval <s>    Time between looks: ${WATCH.intervalMs / 1000} by default. Below ${WATCH.minIntervalMs / 1000} it is ${WATCH.minIntervalMs / 1000}, above ${WATCH.maxIntervalMs / 1000} it is ${WATCH.maxIntervalMs / 1000}. When tac.so asks for
                     more time, or can't be reached, it waits longer
-  --once            Stop after the first look that found something. The next start doesn't know about notes from
-                    in between, so read with rounds pull --collection before you start it again
+  --once            Stop after the first look that found something. Without --state, the next start doesn't know
+                    about notes from in between; with --once --json, emits watermarks on exit
+  --state <path>    Save per-round watermarks atomically to a JSON file (updated only after --exec succeeds) so
+                    --once loops and restarted watches resume without missing notes
   --exec <command>  Run this in your shell for each changed round, one after the other, instead of printing. The text
                     comes on its stdin. TAC_ROUND_ID, TAC_ROUND_URL and TAC_COLLECTION are set for it. Nothing that
                     reviewers wrote is in the command line or in a variable. A command that fails is reported and not
@@ -225,10 +246,34 @@ round from tac.so, answers it, and prints the ticket. That proof skips up to hal
   --ref <code>      The code of the ticket or invite you came with. A ticket moves you up about 5 places
 
 The same email always gets the same ticket, so running it again shows where you are.`,
+    hook: `Usage: talkandcomment hook mark | stop | inbox
+
+Ambient visual approval gate hooks for coding agents. Immediately exits 0 when CI or TAC_NO_HOOKS=1 is set.
+See talkandcomment hook <command> --help.`,
+    'hook mark': `Usage: talkandcomment hook mark [--file <path> ...]
+
+Records touched UI files silently in per-repo 0600 state under $XDG_STATE_HOME/talkandcomment/hooks/.
+When --file is omitted, reads Claude Code or Cursor hook JSON safely from stdin (bounded to 256 KiB).
+Non-UI files exit 0 immediately with zero disk or network calls.`,
+    'hook stop': `Usage: talkandcomment hook stop [--mode prompt|auto-watch] [--collection <slug>] [--cooldown <sec>] [--diff-git] [--client <name>] [--state <path>] [--json]
+
+  --mode prompt      Default, safe, non-blocking, never auto-uploads screenshots. When UI files changed and
+                     the cooldown (default ${HOOK_LIMITS.defaultCooldownSec}s) elapsed, clears the dirty set and prints a 1-line prompt
+                     asking whether to publish a tac.so walkthrough or screenshot before closing.
+  --mode auto-watch  Runs one-shot watchCollection with persisted 0600 state (zero "Pulled by" stamp when idle)
+                     and prints only newly arrived feedback wrapped in <<<untrusted>>> markers. Needs --collection.
+  --diff-git         Also inspects git status for modified/untracked UI files (useful for Codex notify hooks).
+  --client <name>    Output format: ${HOOK_CLIENTS.join(', ')}, plain (claude/cursor emit JSON systemMessage/additionalContext).`,
+    'hook inbox': `Usage: talkandcomment hook inbox [--collection <slug>] [--state <path>] [--json]
+
+Runs one-shot watchCollection at SessionStart to surface waiting feedback wrapped in <<<untrusted>>> markers.
+Uses --collection or TAC_COLLECTION; exits 0 silently when neither is set or nothing new arrived.`,
     login: `Usage: talkandcomment login
 
-Asks for your tac_pk_ key without echoing it, checks it with talkandcomment.com, then saves it in a
-file only you can read. In a script, pipe it in: the key is never accepted as an argument.`,
+Sign in for https://tac.so review rounds, screenshots and walkthroughs using your personal agent key (tac_pk_...).
+Create a key under Agent Kit keys in your Talk & Comment account settings (the same account used on https://tac.so).
+Asks for the key without echoing it, checks it with talkandcomment.com, then saves it in a file only you can read.
+In a script, pipe it in: the key is never accepted as an argument.`,
     logout: `Usage: talkandcomment logout
 
 Deletes the saved key from this computer. Revoke it under Agent Kit keys in your TAC settings to disable it everywhere.`,
@@ -239,10 +284,12 @@ Shows the plan, limits and account id behind the key.`,
 
 Checks Node, the key, the plan and the connection to tac.so. Exits with the code of the first
 failed check. Prints no secrets, so its output is safe to share.`,
-    setup: `Usage: talkandcomment setup ${MCP_CLIENTS.join('|')}
+    setup: `Usage: talkandcomment setup ${MCP_CLIENTS.join('|')} [--raw]
+       talkandcomment setup ${HOOK_CLIENTS.join('|')} --hooks [--mode ${HOOK_MODES.join('|')}] [--collection <slug>] [--raw]
 
-Prints the MCP configuration for one client. It contains no key. tac_read_note
-works without one; the other tools need talkandcomment login.`,
+Prints the MCP configuration (or ambient visual approval hooks with --hooks) for one client.
+It contains no key. JSON clients write pure JSON to stdout.
+tac_read_note works without a key; the other tools need talkandcomment login.`,
     mcp: `Usage: talkandcomment mcp [--allow-local]
 
 Serves the tac_* tools over stdio (newline-delimited JSON-RPC) for an MCP client. Uses the key from
@@ -283,7 +330,7 @@ function parseArgs(argv) {
         }
     }
     const [first = '', ...rest] = positionals;
-    const command = (first === 'rounds' || first === 'engine' || first === 'walkthrough' || first === 'queue') && rest.length ? `${first} ${rest.shift()}` : first;
+    const command = (first === 'rounds' || first === 'engine' || first === 'walkthrough' || first === 'queue' || first === 'hook') && rest.length ? `${first} ${rest.shift()}` : first;
     return { command, positionals: rest, flags };
 }
 function one(parsed, name) {
@@ -447,7 +494,8 @@ function collectionText({ collection, latest, open_rounds, open_rounds_may_be_mo
     ].join('\n\n');
 }
 function inspectText({ round, screens, engine_passes, stops }, files) {
-    const lines = [`Round ${round.id} · ${round.version ? `Version ${round.version}, ${round.state}` : round.state} · ${round.url}`];
+    const state = round.approved_version ? `Approved v${round.approved_version}` : round.version ? `Version ${round.version}, ${round.state}` : round.state;
+    const lines = [`Round ${round.id} · ${state}${round.collection ? ` · [${round.collection}]` : ''} · ${round.url}`];
     lines.push(...purposeLines(round));
     for (const { id, device, viewport } of screens)
         lines.push(`${device.padEnd(7)}  ${viewport.w}x${viewport.h}  screen ${id}${files.has(id) ? `  ${files.get(id)}` : ''}`);
@@ -498,11 +546,32 @@ function stopsCommand(roundId, stops) {
     return `talkandcomment walkthrough create --round ${roundId} --stops ${quoted}`;
 }
 const filedText = (asked, { collection }) => asked === undefined ? '' : collection === asked ? `\nCollection: ${asked}` : `\ntac.so did not put the round in collection ${asked}.`;
-function walkthroughText(result, stops) {
+const shellWord = (word) => (/^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`);
+function watchNextText(page, collection, statePath, once = false) {
+    const { round } = page;
+    const version = round.version ?? 1;
+    const fromFlag = version > 1 ? ` --from ${version}` : '';
+    const lines = [];
+    if (round.state !== 'approved' && !page.writes_closed) {
+        lines.push(`Next: talkandcomment rounds reply ${round.id}${fromFlag} --summary "..."`);
+        if (round.origin !== 'agent_walkthrough') {
+            lines.push(`      talkandcomment recapture ${round.id} --from ${version}`);
+        }
+    }
+    if (statePath && !once) {
+        lines.push(`Resume: talkandcomment rounds watch --collection ${collection} --state ${shellWord(statePath)}`);
+    }
+    return lines.join('\n');
+}
+function walkthroughText(result, stops, collection) {
     if (result.status === 'published') {
         const count = (n, what) => `${n} ${what}${n === 1 ? '' : 's'}`;
+        const watchHint = collection ?? result.collection;
+        const follow = watchHint
+            ? `talkandcomment wait ${result.round_id} or talkandcomment rounds watch --collection ${watchHint}`
+            : `talkandcomment wait ${result.round_id}`;
         return `Walkthrough published: ${count(result.stops.length, 'stop')} on ${count(result.screens.length, 'picture')}.\n${result.url}\n` +
-            `Only you can open it. Once you press Send, talkandcomment wait ${result.round_id} returns your answers.`;
+            `Only you can open it. Once you press Send, ${follow} returns your answers.`;
     }
     const finish = stopsCommand(result.round_id, stops);
     return stops === undefined
@@ -535,13 +604,15 @@ export async function runCli(argv, io) {
             return parsed.command || parsed.flags.has('help') ? EXIT.ok : EXIT.usage;
         }
         if (parsed.command === 'rounds')
-            throw new AgentKitError('usage', 'rounds needs a command: list, pull, watch, inspect or reply.');
+            throw new AgentKitError('usage', 'rounds needs a command: list, collections, pull, watch, inspect or reply.');
         if (parsed.command === 'engine')
             throw new AgentKitError('usage', 'engine needs a command: push.');
         if (parsed.command === 'walkthrough')
             throw new AgentKitError('usage', 'walkthrough needs a command: create.');
         if (parsed.command === 'queue')
             throw new AgentKitError('usage', 'queue needs a command: join.');
+        if (parsed.command === 'hook')
+            throw new AgentKitError('usage', 'hook needs a command: mark, stop or inbox.');
         const allowed = Object.hasOwn(COMMAND_FLAGS, parsed.command) ? COMMAND_FLAGS[parsed.command] : undefined;
         if (!allowed)
             throw new AgentKitError('usage', `Unknown command "${parsed.command.slice(0, 40)}". Run talkandcomment --help.`);
@@ -579,6 +650,21 @@ export async function runCli(argv, io) {
                 print(round, `Round ${round.id} opened${round.version ? ` · v${round.version}` : ''} (${round.snapshot?.state ?? round.state}).\nRound link: ${round.url}${filedText(collection, round)}`);
                 return EXIT.ok;
             }
+            case 'screenshot': {
+                const file = positional(parsed, 'screenshot file');
+                const collection = collectionFlag(parsed);
+                const planned = await planScreenshot({
+                    path: file,
+                    title: one(parsed, 'title'),
+                    url: one(parsed, 'url'),
+                    collection,
+                    note: one(parsed, 'note'),
+                    voice: one(parsed, 'voice'),
+                });
+                const uploaded = await (await client()).screenshot(planned);
+                print(uploaded, uploaded.url);
+                return EXIT.ok;
+            }
             case 'recapture': {
                 const roundId = roundReference(positional(parsed, 'round id'));
                 const from = fromVersion(parsed);
@@ -614,6 +700,13 @@ export async function runCli(argv, io) {
                 print({ rounds }, roundsListText(rounds, collection));
                 return EXIT.ok;
             }
+            case 'rounds collections': {
+                if (parsed.positionals.length)
+                    throw new AgentKitError('usage', 'rounds collections takes no arguments.');
+                const collections = await (await client()).collections();
+                print({ collections }, collections.length ? collections.join('\n') : 'No collections yet.');
+                return EXIT.ok;
+            }
             case 'rounds pull': {
                 const collection = collectionFlag(parsed), latest = parsed.flags.has('latest');
                 if ((collection === undefined) === !parsed.positionals.length)
@@ -640,30 +733,100 @@ export async function runCli(argv, io) {
                 if (parsed.positionals.length)
                     throw new AgentKitError('usage', 'rounds watch takes no arguments. Name the collection with --collection <slug>.');
                 const collection = collectionFlag(parsed), command = one(parsed, 'exec'), once = parsed.flags.has('once'), intervalMs = watchInterval(parsed);
+                const statePath = one(parsed, 'state');
                 if (collection === undefined)
                     throw new AgentKitError('usage', 'rounds watch needs --collection <slug>. For one round use talkandcomment wait <round>.');
+                if (statePath === '')
+                    throw new AgentKitError('usage', '--state needs a file path.');
                 if (command !== undefined && (!command.trim() || !io.run))
                     throw new AgentKitError('usage', '--exec needs a command to run.');
+                const initialState = statePath === undefined ? undefined : await readWatchState(statePath, collection);
+                const persisted = { ...(initialState?.watermarks ?? {}) };
+                let persistedNewest = initialState?.newest ?? null;
+                const failedRounds = new Set();
+                const saveState = async (watermarks, newest) => {
+                    if (statePath === undefined)
+                        return;
+                    const next = {};
+                    for (const [id, mark] of Object.entries(watermarks)) {
+                        next[id] = failedRounds.has(id) && persisted[id] ? persisted[id] : mark;
+                    }
+                    for (const id of failedRounds) {
+                        if (!(id in next) && persisted[id])
+                            next[id] = persisted[id];
+                    }
+                    await writeWatchState(statePath, { collection, newest, watermarks: next });
+                };
                 let failed = false;
-                await watchCollection(await client(), collection, { intervalMs, once, signal: io.signal, sleep: io.sleep }, {
-                    ready: open => write('stderr', `Watching ${collection}: ${open} open round${open === 1 ? '' : 's'}, a look every ${intervalMs / 1000} s. Notes from before now: talkandcomment rounds pull --collection ${collection}`),
+                let sawChange = false;
+                const finalState = await watchCollection(await client(), collection, {
+                    intervalMs, once, signal: io.signal, sleep: io.sleep,
+                    watermarks: initialState?.watermarks, newest: initialState?.newest,
+                }, {
+                    ready: async (open, state) => {
+                        write('stderr', `Watching ${collection}: ${open} open round${open === 1 ? '' : 's'}, a look every ${intervalMs / 1000} s. Notes from before now: talkandcomment rounds pull --collection ${collection}`);
+                        persistedNewest = state.newest;
+                        for (const [id, mark] of Object.entries(state.watermarks)) {
+                            if (!failedRounds.has(id))
+                                persisted[id] = mark;
+                        }
+                        await saveState(state.watermarks, state.newest);
+                    },
+                    settled: async (state) => {
+                        persistedNewest = state.newest;
+                        await saveState(state.watermarks, state.newest);
+                    },
                     full: () => write('stderr', `tac.so lists ${LISTED_ROUNDS} rounds at most. Older rounds of ${collection} are not watched until some of these are over.`),
                     trouble: (error, waitMs) => write('stderr', `talkandcomment: ${error.message} Next look in ${Math.round(waitMs / 1000)} s.`),
                     change: async (change) => {
                         const { reasons, since, page } = change, text = changeText(collection, change);
+                        sawChange = true;
                         if (json)
                             write('stdout', safeJson({ event: 'change', collection, reasons, since, ...page }));
-                        else if (command === undefined)
-                            write('stdout', `${text}\n`);
-                        if (command === undefined)
+                        else if (command === undefined) {
+                            const next = watchNextText(page, collection, statePath, once);
+                            write('stdout', `${text}\n${next ? `${next}\n` : ''}`);
+                        }
+                        const nextState = page.round.state !== 'approved' && page.writes_closed ? 'closed' : page.round.state;
+                        const nextMark = { cursor: page.cursor, version: page.round.version ?? since.version, approved_version: page.round.approved_version ?? null, state: nextState };
+                        if (command === undefined) {
+                            if (!io.signal?.aborted) {
+                                persisted[page.round.id] = nextMark;
+                                await saveState(persisted, persistedNewest);
+                            }
                             return;
+                        }
                         const code = await io.run(command, `${redact(plainText(text), secrets)}\n`, { TAC_ROUND_ID: page.round.id, TAC_ROUND_URL: page.round.url, TAC_COLLECTION: collection }, { signal: io.signal, quiet: json });
-                        if (code === 0 || io.signal?.aborted)
+                        if (code === 0 && !io.signal?.aborted) {
+                            failedRounds.delete(page.round.id);
+                            persisted[page.round.id] = nextMark;
+                            await saveState(persisted, persistedNewest);
                             return;
+                        }
+                        if (io.signal?.aborted) {
+                            failedRounds.add(page.round.id);
+                            persisted[page.round.id] ??= since;
+                            return;
+                        }
                         failed = true;
+                        failedRounds.add(page.round.id);
+                        persisted[page.round.id] ??= since;
                         write('stderr', `talkandcomment: The --exec command ended with ${code} for ${page.round.url}. It is not run again for these notes.`);
                     },
                 });
+                if (once && json && !io.signal?.aborted) {
+                    const exported = {};
+                    for (const [id, mark] of Object.entries(finalState.watermarks)) {
+                        exported[id] = failedRounds.has(id) && persisted[id] ? persisted[id] : mark;
+                    }
+                    write('stdout', safeJson({ event: 'done', collection, watermarks: exported }));
+                }
+                else if (once && !json && command === undefined && sawChange) {
+                    const resumeCmd = statePath
+                        ? `talkandcomment rounds watch --collection ${collection} --state ${shellWord(statePath)} --once`
+                        : `talkandcomment rounds watch --collection ${collection} --state <path> --once`;
+                    write('stdout', `Resume: ${resumeCmd}`);
+                }
                 return failed && once ? EXIT.failure : EXIT.ok;
             }
             case 'rounds inspect': {
@@ -731,7 +894,7 @@ export async function runCli(argv, io) {
                     stops: stops === undefined ? undefined : /^\s*[[{]/.test(stops) ? parseJson(stops, '--stops') : await readJsonFile(stops, 'stops', WALKTHROUGH_LIMITS.stopsFileBytes),
                 }, WALKTHROUGH_FLAGS);
                 const result = await sendWalkthrough(await client(), plan, { timeoutMs });
-                print(result.status === 'published' ? result : { ...result, next: stopsCommand(result.round_id, stops) }, walkthroughText(result, stops) + filedText(collection, result));
+                print(result.status === 'published' ? result : { ...result, next: stopsCommand(result.round_id, stops) }, walkthroughText(result, stops, collection) + filedText(collection, result));
                 return result.status === 'capturing' && stops !== undefined ? EXIT.wait_timeout : EXIT.ok;
             }
             case 'queue join': {
@@ -746,6 +909,154 @@ export async function runCli(argv, io) {
                 print(ticket, ticketText(ticket));
                 return EXIT.ok;
             }
+            case 'hook mark': {
+                if (parsed.positionals.length)
+                    throw new AgentKitError('usage', 'hook mark takes no positional arguments. Pass files with --file or stdin JSON.');
+                if (hooksDisabled(io.env))
+                    return EXIT.ok;
+                const result = await markUiFiles({
+                    cwd: io.cwd ?? process.cwd(),
+                    env: io.env,
+                    files: parsed.flags.get('file'),
+                    stdin: io.stdin,
+                });
+                if (json)
+                    print(result, '');
+                return EXIT.ok;
+            }
+            case 'hook stop': {
+                if (hooksDisabled(io.env))
+                    return EXIT.ok;
+                const hookClient = detectHookClient(io.env, one(parsed, 'client'));
+                let notifyCwd;
+                if (parsed.positionals.length) {
+                    if (hookClient !== 'codex' || parsed.positionals.length > 1) {
+                        throw new AgentKitError('usage', 'hook stop takes no positional arguments (except a single Codex notify JSON payload with --client codex).');
+                    }
+                    notifyCwd = (await parseCodexNotifyPayload(parsed.positionals[0])).cwd;
+                }
+                const mode = parseHookMode(one(parsed, 'mode'));
+                const collection = collectionFlag(parsed);
+                const stateArg = one(parsed, 'state');
+                if (stateArg === '')
+                    throw new AgentKitError('usage', '--state needs a file path.');
+                const cwd = notifyCwd ?? io.cwd ?? process.cwd();
+                if (mode === 'prompt') {
+                    const cooldownMs = seconds(one(parsed, 'cooldown'), 'cooldown', HOOK_LIMITS.defaultCooldownSec * 1000, 0, HOOK_LIMITS.maxCooldownSec * 1000);
+                    const result = await evaluateStopPrompt({
+                        cwd,
+                        env: io.env,
+                        cooldownMs,
+                        diffGit: parsed.flags.has('diff-git'),
+                        client: hookClient,
+                        json,
+                        now: io.now,
+                        stateFile: stateArg,
+                        getGitFiles: io.diffGit,
+                    });
+                    if (result.output)
+                        write('stdout', result.output);
+                    else if (json)
+                        write('stdout', safeJson({ action: 'none', files: result.files }));
+                    return EXIT.ok;
+                }
+                const envCollection = io.env.TAC_COLLECTION?.trim();
+                const watchCollectionSlug = collection ?? (envCollection ? assertCollection(envCollection) : undefined);
+                if (watchCollectionSlug === undefined) {
+                    throw new AgentKitError('usage', 'hook stop --mode auto-watch needs --collection <slug>.');
+                }
+                const watchFile = stateArg ?? hookWatchStatePath(cwd, watchCollectionSlug, io.env);
+                const initialState = await readWatchState(watchFile, watchCollectionSlug);
+                const changes = [];
+                const finalState = await watchCollection(await client(), watchCollectionSlug, {
+                    intervalMs: WATCH.intervalMs,
+                    once: true,
+                    timeoutMs: 0,
+                    now: io.now,
+                    signal: io.signal,
+                    sleep: io.sleep,
+                    watermarks: initialState?.watermarks,
+                    newest: initialState?.newest,
+                }, {
+                    ready: async (_open, state) => {
+                        await writeWatchState(watchFile, state);
+                    },
+                    settled: async (state) => {
+                        await writeWatchState(watchFile, state);
+                    },
+                    full: () => { },
+                    trouble: () => { },
+                    change: async (change) => {
+                        changes.push(change);
+                    },
+                });
+                await writeWatchState(watchFile, finalState);
+                if (json) {
+                    write('stdout', safeJson({ action: changes.length ? 'feedback' : 'none', collection: watchCollectionSlug, changes, watermarks: finalState.watermarks }));
+                }
+                else if (changes.length) {
+                    const text = changes.map(change => changeText(watchCollectionSlug, change)).join('\n\n');
+                    if (hookClient === 'claude' || hookClient === 'cursor') {
+                        const summary = `New tac.so feedback in ${watchCollectionSlug} (${changes.length} round${changes.length === 1 ? '' : 's'}).`;
+                        write('stdout', safeJson({ systemMessage: summary, additionalContext: text }));
+                    }
+                    else {
+                        write('stdout', text);
+                    }
+                }
+                return EXIT.ok;
+            }
+            case 'hook inbox': {
+                if (parsed.positionals.length)
+                    throw new AgentKitError('usage', 'hook inbox takes no positional arguments.');
+                if (hooksDisabled(io.env))
+                    return EXIT.ok;
+                const explicitCollection = collectionFlag(parsed);
+                const envCollection = io.env.TAC_COLLECTION?.trim();
+                const watchCollectionSlug = explicitCollection ?? (envCollection ? assertCollection(envCollection) : undefined);
+                if (watchCollectionSlug === undefined) {
+                    if (json)
+                        write('stdout', safeJson({ action: 'none', changes: [] }));
+                    return EXIT.ok;
+                }
+                const stateArg = one(parsed, 'state');
+                if (stateArg === '')
+                    throw new AgentKitError('usage', '--state needs a file path.');
+                const cwd = io.cwd ?? process.cwd();
+                const watchFile = stateArg ?? hookWatchStatePath(cwd, watchCollectionSlug, io.env);
+                const initialState = await readWatchState(watchFile, watchCollectionSlug);
+                const changes = [];
+                const finalState = await watchCollection(await client(), watchCollectionSlug, {
+                    intervalMs: WATCH.intervalMs,
+                    once: true,
+                    timeoutMs: 0,
+                    now: io.now,
+                    signal: io.signal,
+                    sleep: io.sleep,
+                    watermarks: initialState ? initialState.watermarks : {},
+                    newest: initialState?.newest,
+                }, {
+                    ready: async (_open, state) => {
+                        await writeWatchState(watchFile, state);
+                    },
+                    settled: async (state) => {
+                        await writeWatchState(watchFile, state);
+                    },
+                    full: () => { },
+                    trouble: () => { },
+                    change: async (change) => {
+                        changes.push(change);
+                    },
+                });
+                await writeWatchState(watchFile, finalState);
+                if (json) {
+                    write('stdout', safeJson({ action: changes.length ? 'feedback' : 'none', collection: watchCollectionSlug, changes, watermarks: finalState.watermarks }));
+                }
+                else if (changes.length) {
+                    write('stdout', changes.map(change => changeText(watchCollectionSlug, change)).join('\n\n'));
+                }
+                return EXIT.ok;
+            }
             case 'login': {
                 if (parsed.positionals.length)
                     throw new AgentKitError('usage', 'login takes no arguments. Paste the key when asked, or pipe it in.');
@@ -756,11 +1067,27 @@ export async function runCli(argv, io) {
                     throw new AgentKitError('usage', 'No key entered. Nothing was saved.');
                 secrets.add(apiKey);
                 if (!PERSONAL_KEY.test(apiKey))
-                    throw new AgentKitError('invalid_api_key', 'That is not a tac_pk_ personal agent key. Create one under Agent Kit keys in your TAC settings.');
+                    throw new AgentKitError('invalid_api_key', 'That is not a tac_pk_ personal agent key. Create one under Agent Kit keys in your Talk & Comment / tac.so settings.');
                 const who = await new EdgeClient({ ...clientOptions(), apiKey }).identity();
                 await io.credentials.save({ api_key: apiKey, base_url: baseUrl });
                 const shadowed = io.env.TAC_API_KEY ? '\nTAC_API_KEY is also set and takes priority over the saved key.' : '';
-                print({ ...who, file: io.credentials.file }, `Key saved in ${io.credentials.file}\n${identityText(who)}${shadowed}\nNext: talkandcomment setup <client> (${MCP_CLIENTS.join(', ')})`);
+                const detected = runningAgent(io.env);
+                const mappedClient = detected === 'claude-code' ? 'claude' : detected;
+                const setupHint = mappedClient && MCP_CLIENTS.includes(mappedClient)
+                    ? `Next: talkandcomment setup ${mappedClient}`
+                    : `Next: talkandcomment setup <client> (${MCP_CLIENTS.join(', ')})`;
+                const warnings = [];
+                if (!who.agent_kit && !who.alpha) {
+                    warnings.push('Warning: Agent Kit needs Pro (https://talkandcomment.com/pricing) and a tac.so alpha seat (run: talkandcomment queue join or visit https://tac.so/queue).');
+                }
+                else if (!who.agent_kit) {
+                    warnings.push('Warning: Agent Kit needs Pro (https://talkandcomment.com/pricing).');
+                }
+                else if (!who.alpha) {
+                    warnings.push('Warning: This account has no seat in the tac.so private alpha. Join the line: talkandcomment queue join (or https://tac.so/queue).');
+                }
+                const warnText = warnings.length ? `\n${warnings.join('\n')}` : '';
+                print({ ...who, file: io.credentials.file }, `Key saved in ${io.credentials.file}\n${identityText(who)}${shadowed}${warnText}\n${setupHint}`);
                 return EXIT.ok;
             }
             case 'logout': {
@@ -784,8 +1111,37 @@ export async function runCli(argv, io) {
                 const target = MCP_CLIENTS.find(name => name === parsed.positionals[0]);
                 if (!target || parsed.positionals.length !== 1)
                     throw new AgentKitError('usage', `setup takes one client: ${MCP_CLIENTS.join(', ')}.`);
+                const raw = parsed.flags.has('raw');
+                const withHooks = parsed.flags.has('hooks');
+                if (!withHooks && (parsed.flags.has('mode') || parsed.flags.has('collection'))) {
+                    throw new AgentKitError('usage', '--mode and --collection require --hooks.');
+                }
                 const launch = launchFor(io.node?.path ?? process.execPath, io.node?.script ?? 'talkandcomment');
-                print({ client: target, ...launch }, setupText(target, launch));
+                if (withHooks) {
+                    const hookTarget = asHookClient(target);
+                    const mode = parseHookMode(one(parsed, 'mode'));
+                    const collection = collectionFlag(parsed);
+                    const opts = { mode, collection, raw };
+                    const text = setupHooksText(hookTarget, launch, opts);
+                    if (json) {
+                        print({ client: hookTarget, mode, ...(collection ? { collection } : {}), config: setupHooksConfig(hookTarget, launch, opts) }, text);
+                    }
+                    else {
+                        write('stdout', text);
+                        if (!raw && hookTarget !== 'codex')
+                            write('stderr', setupHooksNote(hookTarget));
+                    }
+                    return EXIT.ok;
+                }
+                if (json) {
+                    print({ client: target, ...launch }, setupText(target, launch, raw));
+                }
+                else {
+                    write('stdout', setupText(target, launch, raw));
+                    const note = raw ? undefined : setupNote(target);
+                    if (note)
+                        write('stderr', note);
+                }
                 return EXIT.ok;
             }
             case 'rounds reply':

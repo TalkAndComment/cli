@@ -2,7 +2,7 @@ import { constants } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
 import path from 'node:path';
 import { parseGeometry } from './artifact.js';
-import { PIN_INPUT, REGION_INPUT, text } from './engine.js';
+import { text } from './engine.js';
 import { AgentKitError } from './errors.js';
 import { isRecord } from './http.js';
 import { assertCollection, ROUND_ID } from './url-policy.js';
@@ -63,6 +63,7 @@ export function readStops(input, { screens = WALKTHROUGH_LIMITS.pictures, ids = 
     });
 }
 const words = (description, maxLength) => ({ type: 'string', description, minLength: 1, maxLength });
+const fraction = { type: 'number', minimum: 0, maximum: 1 };
 export const STOPS_INPUT = {
     type: 'array', minItems: 1, maxItems: WALKTHROUGH_LIMITS.stops, description: 'The stops, in the order they play. Most important first.',
     items: {
@@ -70,7 +71,20 @@ export const STOPS_INPUT = {
         properties: {
             screen: { type: 'integer', minimum: 1, maximum: WALKTHROUGH_LIMITS.pictures, description: 'Number of the picture, from 1, in the order of images. For a captured url, 1 is desktop and 2 is phone. Left out, it is 1.' },
             screen_id: words('With round_id only: the screen id from tac_get_round_screens, in place of screen.', 64),
-            geometry: { description: 'The exact spot, as fractions of the picture\'s width and height from the top left.', oneOf: [PIN_INPUT, REGION_INPUT] },
+            geometry: {
+                type: 'object',
+                description: 'The exact spot, as fractions of the picture\'s width and height from the top left. Use kind "pin" with point { x, y }, or kind "region" with x, y, width, height.',
+                required: ['kind'],
+                additionalProperties: false,
+                properties: {
+                    kind: { type: 'string', enum: ['pin', 'region'] },
+                    point: { type: 'object', properties: { x: fraction, y: fraction }, required: ['x', 'y'], additionalProperties: false },
+                    x: fraction,
+                    y: fraction,
+                    width: fraction,
+                    height: fraction,
+                },
+            },
             text: words('What the owner hears and reads here. One or two short sentences.', WALKTHROUGH_LIMITS.text),
             audio: words('Path of a recording of the text on this computer, MP4 or WebM, up to 2 MiB. Leave out if you have none.', 4096),
             audio_ms: { type: 'integer', minimum: WALKTHROUGH_LIMITS.minRecordingMs, maximum: WALKTHROUGH_LIMITS.recordingMs, description: 'Length of that recording in milliseconds. Goes with audio.' },
@@ -94,7 +108,7 @@ function checkFile(stats, what, maxBytes) {
     if (stats.size > maxBytes)
         throw usage(`${what} is over ${maxBytes / MIB} MiB.`);
 }
-async function readLocal(input, what, maxBytes) {
+export async function readLocal(input, what, maxBytes) {
     if (!input.trim())
         throw usage(`${what} needs a path.`);
     if (/^\s*(?:[a-z][a-z0-9+.-]+:|[\\/]{2})/i.test(input))

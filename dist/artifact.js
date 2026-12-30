@@ -3,8 +3,38 @@ import { isRecord } from './http.js';
 import { parsePointerTelemetry } from './telemetry/schema.js';
 import { assertRoundId, ROUND_ID } from './url-policy.js';
 const invalid = () => new AgentKitError('bad_response', 'Invalid screenshot feedback context.');
+const ROUND_LINK = /^\/r\/([A-Za-z0-9_-]{8,64})\/?$/;
+const GUEST_LINK = /^\/g\/([A-Za-z0-9_-]{8,64})(?:\/|$)/;
+const VERSION_QUERY = /^\?version=[1-9][0-9]{0,9}$/;
+const guestError = () => new AgentKitError('usage', 'That is a guest link; pass the round id or https://tac.so/r/<id>.');
 export function roundReference(input) {
-    return assertRoundId(input.startsWith('https://tac.so/r/') ? input.slice('https://tac.so/r/'.length) : input);
+    if (ROUND_ID.test(input))
+        return assertRoundId(input);
+    if (input.startsWith('tac://') || input.startsWith('https://')) {
+        let url;
+        try {
+            url = new URL(input);
+        }
+        catch {
+            return assertRoundId(input);
+        }
+        const validMeta = !url.username && !url.password && !url.port && !url.hash && (!url.search || VERSION_QUERY.test(url.search));
+        if (url.protocol === 'tac:') {
+            if (url.hostname === 'g')
+                throw guestError();
+            const match = /^\/([A-Za-z0-9_-]{8,64})\/?$/.exec(url.pathname);
+            if (url.hostname === 'r' && validMeta && match?.[1])
+                return assertRoundId(match[1]);
+        }
+        else if (url.hostname === 'tac.so' || url.hostname === 'www.tac.so') {
+            if (GUEST_LINK.test(url.pathname))
+                throw guestError();
+            const match = ROUND_LINK.exec(url.pathname);
+            if (validMeta && match?.[1])
+                return assertRoundId(match[1]);
+        }
+    }
+    return assertRoundId(input);
 }
 const isUnit = (n) => typeof n === 'number' && n >= 0 && n <= 1;
 function unitPoint(value) {

@@ -13,6 +13,7 @@ export const EDGE_PATHS = {
     collection: (slug) => `/api/agent/rounds?collection=${slug}`,
     round: (id) => `/api/agent/rounds/${id}`,
     upload: '/api/agent/rounds/upload',
+    screenshot: '/api/agent/rounds/screenshot',
     stops: (id) => `/api/agent/rounds/${id}/stops`,
     asset: (id, asset) => `/api/agent/rounds/${id}/assets/${asset}`,
     enginePasses: (id, replace) => `/api/agent/rounds/${id}/engine-passes${replace ? '?replace=true' : ''}`,
@@ -217,6 +218,16 @@ function parsePublished(value, sent) {
         throw bad('stop');
     return { round_id: id, version, mode: 'walkthrough', url: roundUrl(id), ...(collection ? { collection } : {}), screens, stops };
 }
+function parseScreenshot(value) {
+    if (!isRecord(value))
+        throw bad('screenshot');
+    const id = str(value.id, 'round id', 64);
+    if (!ROUND_ID.test(id))
+        throw bad('round id');
+    if (value.url !== roundUrl(id))
+        throw bad('round url');
+    return { id, url: roundUrl(id) };
+}
 const recordingFiles = (recordings) => recordings.map(({ stop, mime, bytes }) => ({ field: `audio-${stop}`, mime, bytes }));
 function walkthroughForm(json, files) {
     const form = new FormData();
@@ -298,6 +309,11 @@ const REFUSALS = {
     not_agent_walkthrough: ['round_closed', 'Stops go only on a walkthrough that an agent opened. Publish a new walkthrough.'],
     round_has_notes: ['round_closed', 'Someone already left a note on this walkthrough, so it takes no stops. Publish a new walkthrough.'],
     invalid_image: ['usage', 'tac.so could not read a picture. Send PNG or baseline JPEG files; progressive JPEG does not work.'],
+    invalid_upload: ['usage', 'tac.so rejected the screenshot upload. Send one PNG or baseline JPEG up to 10 MiB and a title up to 200 characters.'],
+    invalid_url: ['usage', 'The screenshot URL must be a public https address, or left empty.'],
+    invalid_note: ['usage', 'tac.so rejected the opening note. Keep text under 4,000 characters.'],
+    invalid_voice: ['usage', 'tac.so could not read the voice recording. Send an MP4 or WebM audio file up to 2 MiB and 60 seconds.'],
+    key_reused: ['round_closed', 'This Idempotency-Key belongs to another screenshot or note.'],
     invalid_stop: ['usage', 'tac.so refused a stop. Check its picture, place, text and recording.'],
     unknown_screen: ['usage', 'The round has no such picture. talkandcomment rounds inspect lists the ones it has.'],
     invalid_collection: ['usage', COLLECTION_RULE],
@@ -356,8 +372,23 @@ export class EdgeClient {
         const result = await boundedRequest(`${origin}${EDGE_PATHS.exchange}`, { method: 'POST', headers: { Authorization: `Bearer ${this.apiKey}`, Accept: 'application/json' } }, this.http(16 * 1024));
         if (result.status === 401)
             throw new AgentKitError('key_rejected', 'The personal agent key was rejected: revoked, expired, or the account is no longer on Pro.', 401);
-        if (result.status === 403)
-            throw new AgentKitError('forbidden', 'This account cannot use the Agent Kit.', 403);
+        if (result.status === 403) {
+            let code = '';
+            try {
+                const parsed = JSON.parse(result.body);
+                if (isRecord(parsed) && typeof parsed.code === 'string' && CODE.test(parsed.code))
+                    code = parsed.code;
+            }
+            catch {
+            }
+            if (code === 'ineligible') {
+                throw new AgentKitError('forbidden', 'This account has no seat in the tac.so private alpha (ineligible). Join the line: talkandcomment queue join (or https://tac.so/queue).', 403);
+            }
+            if (code === 'pro_required' || code === 'agent_kit_required') {
+                throw new AgentKitError('forbidden', `Agent Kit needs Pro (${code}). Upgrade at https://talkandcomment.com/pricing.`, 403);
+            }
+            throw new AgentKitError('forbidden', `This account cannot use the Agent Kit${code ? ` (${code})` : ''}.`, 403);
+        }
         if (result.status === 429)
             throw new AgentKitError('unavailable', 'Too many key exchanges; retry later.', 429, result.retryAfter);
         if (result.status >= 500)
@@ -408,8 +439,20 @@ export class EdgeClient {
         const s = result.status;
         if (s === 401)
             return new AgentKitError('key_rejected', 'tac.so refused a fresh sign-in token.', s);
+        if (s === 402 && code === 'round_limit') {
+            return new AgentKitError('quota', 'Active round limit reached (round_limit). Close an open round to free a slot, or upgrade at https://talkandcomment.com/pricing.', s);
+        }
+        if (s === 402 && code === 'capture_limit') {
+            return new AgentKitError('quota', '24-hour capture limit reached (capture_limit). Wait for the 24h window to reset, or upgrade at https://talkandcomment.com/pricing.', s);
+        }
         if (s === 402 || code === 'quota_exceeded')
             return new AgentKitError('quota', `Round quota reached for this plan${suffix}. Upgrade at https://talkandcomment.com/pricing.`, s);
+        if (s === 403 && code === 'ineligible') {
+            return new AgentKitError('forbidden', 'This account has no seat in the tac.so private alpha (ineligible). Join the line: talkandcomment queue join (or https://tac.so/queue).', s);
+        }
+        if (s === 403 && (code === 'agent_kit_required' || code === 'pro_required')) {
+            return new AgentKitError('forbidden', `Agent Kit needs Pro${suffix}. Upgrade at https://talkandcomment.com/pricing.`, s);
+        }
         if (s === 403)
             return new AgentKitError('forbidden', `tac.so refused this action${suffix}.`, s);
         if (s === 404)
@@ -449,6 +492,18 @@ export class EdgeClient {
             throw bad('round list');
         const rounds = value.rounds.map(parseSummary);
         return collection === undefined ? rounds : rounds.filter(round => round.collection === collection);
+    }
+    async collections(signal) {
+        const value = this.json(await this.edge('GET', EDGE_PATHS.rounds, undefined, signal));
+        if (!isRecord(value) || !Array.isArray(value.rounds) || value.rounds.length > 200)
+            throw bad('round list');
+        if (value.collections !== undefined) {
+            if (!Array.isArray(value.collections) || value.collections.length > 200)
+                throw bad('collections');
+            return [...new Set(value.collections.filter(isCollection))].sort();
+        }
+        const rounds = value.rounds.map(parseSummary);
+        return [...new Set(rounds.flatMap(round => (round.collection ? [round.collection] : [])))].sort();
     }
     async roundDetail(roundId, signal) {
         assertRoundId(roundId);
@@ -497,6 +552,56 @@ export class EdgeClient {
                 throw error;
             const { pictureBytes, recordingBytes, totalBytes } = WALKTHROUGH_LIMITS, mib = (bytes) => `${bytes / 1024 / 1024} MiB`;
             throw new AgentKitError('too_large', `The walkthrough is too large for tac.so. A picture can have ${mib(pictureBytes)}, a recording ${mib(recordingBytes)}, and all of them ${mib(totalBytes)} together. A picture with very many pixels, like a long page, is refused too.`, 413);
+        }
+    }
+    async screenshot({ picture, title, url, collection, note, voice }, signal) {
+        if (picture.bytes.byteLength === 0 || picture.bytes.byteLength > MAX_SCREEN_BYTES) {
+            throw new AgentKitError('usage', `The screenshot must be between 1 byte and ${MAX_SCREEN_BYTES / 1024 / 1024} MiB.`);
+        }
+        if (voice && (voice.bytes.byteLength === 0 || voice.bytes.byteLength > WALKTHROUGH_LIMITS.recordingBytes)) {
+            throw new AgentKitError('usage', `The voice recording must be between 1 byte and ${WALKTHROUGH_LIMITS.recordingBytes / 1024 / 1024} MiB.`);
+        }
+        const checkedTitle = title === undefined ? undefined : boundedText(title, LIMITS.title, 'The title');
+        const checkedUrl = url === undefined ? undefined : checkCaptureTarget(url, this.options.allowLocal);
+        if (checkedUrl !== undefined && !this.options.allowLocal && !checkedUrl.startsWith('https://')) {
+            throw new AgentKitError('usage', 'The screenshot URL must be a public https address.');
+        }
+        const checkedCollection = collection === undefined ? undefined : assertCollection(collection);
+        const checkedNote = note === undefined ? undefined : boundedText(note, LIMITS.prompt, 'The note');
+        const noteJson = checkedNote === undefined ? undefined : JSON.stringify({ text: checkedNote });
+        const form = new FormData();
+        const picExt = picture.mime === 'image/png' ? 'png' : 'jpg';
+        form.append('picture', new Blob([picture.bytes], { type: picture.mime }), `picture.${picExt}`);
+        if (checkedTitle !== undefined)
+            form.append('title', checkedTitle);
+        if (checkedUrl !== undefined)
+            form.append('url', checkedUrl);
+        if (checkedCollection !== undefined)
+            form.append('collection', checkedCollection);
+        if (noteJson !== undefined)
+            form.append('note', noteJson);
+        if (voice !== undefined) {
+            const voiceExt = voice.mime === 'audio/mp4' ? 'mp4' : 'webm';
+            form.append('voice', new Blob([voice.bytes], { type: voice.mime }), `voice.${voiceExt}`);
+        }
+        const hash = createHash('sha256').update(JSON.stringify({
+            title: checkedTitle ?? null,
+            url: checkedUrl ?? null,
+            collection: checkedCollection ?? null,
+            note: noteJson ?? null,
+        }));
+        hash.update(`\npicture ${picture.mime} ${picture.bytes.byteLength}\n`).update(picture.bytes);
+        if (voice !== undefined) {
+            hash.update(`\nvoice ${voice.mime} ${voice.bytes.byteLength}\n`).update(voice.bytes);
+        }
+        const idempotencyKey = `tac-${hash.digest('hex')}`;
+        try {
+            return parseScreenshot(this.json(await this.edge('POST', EDGE_PATHS.screenshot, form, signal, { 'Idempotency-Key': idempotencyKey })));
+        }
+        catch (error) {
+            if (!(error instanceof AgentKitError) || error.status !== 413)
+                throw error;
+            throw new AgentKitError('too_large', `The screenshot upload is too large for tac.so. A picture can be up to ${MAX_SCREEN_BYTES / 1024 / 1024} MiB and a voice note up to ${WALKTHROUGH_LIMITS.recordingBytes / 1024 / 1024} MiB.`, 413);
         }
     }
     async publishWalkthrough({ title, url, collection, screens, stops, recordings = [] }, signal) {
