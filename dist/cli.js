@@ -257,7 +257,7 @@ round from tac.so, answers it, and prints the ticket. That proof skips up to hal
   --agent <agent>   The coding agent you use. Found by itself inside Claude Code, Cursor, Codex, Antigravity and OMP
   --handle <name>   A public name for the ticket, like @sam
   --site <url>      A site you are building. Only its host is sent
-  --ref <code>      The code of the ticket or invite you came with. A ticket moves you up about 5 places
+  --ref <code>      The code of the ticket or invite you came with, like au-47k9. A ticket moves you up about 5 places
 
 The same email always gets the same ticket, so running it again shows where you are.`,
     hook: `Usage: ${bin} hook mark | stop | inbox

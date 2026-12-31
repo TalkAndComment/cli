@@ -71,9 +71,10 @@ talkandcomment queue join --email <address> --agent cursor --handle @sam --site 
   Antigravity and OMP it is found by itself.
 - `--handle` is public. Your address goes to tac.so, which passes it to talkandcomment.com to open your seat when it is your
   turn. Of `--site` only the host is sent. Neither is on the ticket.
-- `--ref` takes the code of the ticket you came with. You both move up about 5 places. That works once for each
+- `--ref` takes the code of the ticket you came with, like `au-47k9`. You both move up about 5 places. That works once for each
   network, and not on theirs.
-- The same address always gets the same ticket, so run it again to see where you are. There is also a form at
+- The same address always gets the same ticket, so run it again to see where you are. While the line is
+  short tac.so shows no numbers, and `rank`, `total` and `referral_count` are `null` with `--json`. There is also a form at
   [tac.so/queue](https://tac.so/queue).
 
 ## Connect your agent
