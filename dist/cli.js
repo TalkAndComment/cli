@@ -18,6 +18,7 @@ import { asHookClient, invokedBin, kitText, launchFor, MCP_CLIENTS, setupHooksCo
 import { fence, plainText, safeJson } from './untrusted.js';
 import { assertCollection, resolveBaseUrl, resolveEdgeUrl } from './url-policy.js';
 import { VERSION } from './version.js';
+import { assertVoice, VOICES } from './voices.js';
 import { planWalkthrough, sendWalkthrough, WALKTHROUGH_LIMITS } from './walkthrough.js';
 import { LISTED_ROUNDS, readWatchState, WATCH, watchCollection, writeWatchState } from './watch.js';
 export const WAIT_DEFAULTS = { timeoutMs: 10 * 60_000, maxTimeoutMs: 60 * 60_000, intervalMs: 5_000, minIntervalMs: 1_000, maxIntervalMs: 60_000 };
@@ -34,17 +35,17 @@ const COMMAND_FLAGS = {
     capture: ['title', 'collection'],
     screenshot: ['title', 'url', 'collection', 'note', 'voice'],
     recapture: ['from'],
-    ask: ['prompt', 'choice', 'from'],
+    ask: ['prompt', 'choice', 'from', 'voice'],
     wait: ['timeout', 'interval', 'after', 'label'],
-    respond: ['summary', 'status', 'from'],
+    respond: ['summary', 'status', 'from', 'voice'],
     'rounds list': ['collection'],
     'rounds collections': [],
     'rounds pull': ['after', 'collection', 'latest', 'label'],
     'rounds watch': ['collection', 'interval', 'once', 'exec', 'label', 'state'],
     'rounds inspect': ['download-screens', 'label'],
-    'rounds reply': ['summary', 'status', 'from'],
+    'rounds reply': ['summary', 'status', 'from', 'voice'],
     'engine push': ['from', 'engine', 'name', 'file', 'replace'],
-    'walkthrough create': ['title', 'image', 'markdown', 'url', 'round', 'stops', 'timeout', 'collection'],
+    'walkthrough create': ['title', 'image', 'markdown', 'url', 'round', 'stops', 'voice', 'timeout', 'collection'],
     'queue join': ['email', 'agent', 'site', 'ref', 'handle'],
     'hook mark': ['file'],
     'hook stop': ['mode', 'collection', 'cooldown', 'diff-git', 'client', 'state', 'label'],
@@ -56,6 +57,8 @@ const COMMAND_FLAGS = {
     setup: ['raw', 'hooks', 'mode', 'collection'],
     mcp: [],
 };
+const listenHelp = (what) => `--voice picks the AI voice behind the Listen button of the ${what}: ${VOICES.join(', ')}. off means no AI voice,
+and leaves the button out. The round's owner can change it on tac.so.`;
 const helpTexts = (bin) => ({
     '': `${bin} ${VERSION} - read Talk & Comment voice notes and run tac.so review rounds
 
@@ -124,17 +127,21 @@ Prints the round link (or { id, url } with --json).`,
 
 Queues a new capture of the same public URL on the same private review link.
 Use the version from wait. A stale version never creates a round or retries.`,
-    ask: `Usage: ${bin} ask <round_id> --prompt <text> [--choice <text> ...] [--from <version>] [--json]
+    ask: `Usage: ${bin} ask <round_id> --prompt <text> [--choice <text> ...] [--from <version>] [--voice <name>|off] [--json]
 
-Posts the question reviewers answer on the round (prompt up to ${LIMITS.prompt} characters).`,
+Posts the question reviewers answer on the round (prompt up to ${LIMITS.prompt} characters).
+
+${listenHelp('question')}`,
     wait: `Usage: ${bin} wait <round_id> [--timeout <seconds>] [--interval <seconds>] [--after <cursor>] [--label <name>] [--json]
 
 Polls until reviewers send feedback, the round is approved or closed, or the timeout passes
 (default ${WAIT_DEFAULTS.timeoutMs / 1000}s, max ${WAIT_DEFAULTS.maxTimeoutMs / 1000}s). Pass the printed cursor as --after next time.
 Exit 0 feedback/approved, 6 timed out, 7 agent offline, 5 capture failed, 8 round closed.`,
-    respond: `Usage: ${bin} respond <round_id> --summary <text> [--status addressed|needs_info|declined] [--from <version>] [--json]
+    respond: `Usage: ${bin} respond <round_id> --summary <text> [--status addressed|needs_info|declined] [--from <version>] [--voice <name>|off] [--json]
 
-Writes the agent's receipt (what changed, what is next) back to the round.`,
+Writes the agent's receipt (what changed, what is next) back to the round.
+
+${listenHelp('reply')}`,
     rounds: `Usage: ${bin} rounds list | collections | pull <round> | pull --collection <slug> | watch --collection <slug> | inspect <round> | reply <round> --summary <text>
 
 See ${bin} rounds <command> --help.`,
@@ -203,7 +210,7 @@ while nobody has decided on or answered the first.`,
     walkthrough: `Usage: ${bin} walkthrough create --image <path> --stops <json-or-file>
 
 See ${bin} walkthrough create --help.`,
-    'walkthrough create': `Usage: ${bin} walkthrough create (--image <path> ... --markdown <path> ... | --url <page> | --round <round>) --stops <json-or-file> [--title <text>] [--collection <slug>] [--timeout <seconds>] [--json]
+    'walkthrough create': `Usage: ${bin} walkthrough create (--image <path> ... --markdown <path> ... | --url <page> | --round <round>) --stops <json-or-file> [--voice <name>|off] [--title <text>] [--collection <slug>] [--timeout <seconds>] [--json]
 
 Shows work you just built: numbered stops on its pictures, played in order. Only the account's owner can open
 the link. They play the stops and answer by voice, and ${bin} wait <round> returns the answers.
@@ -216,6 +223,9 @@ the link. They play the stops and answer by voice, and ${bin} wait <round> retur
   --round <round>   Put the stops on a round opened that way
   --collection <c>  File the new round under a project, like client-site. Not with --round
   --stops <stops>   JSON, or a file that holds it (up to ${WALKTHROUGH_LIMITS.stopsFileBytes / 1024} KiB): a list of 1 to ${WALKTHROUGH_LIMITS.stops} stops in the order they play
+  --voice <name>    An AI voice that reads out the stops without a recording: ${VOICES.join(', ')}.
+                    Recordings in stops[].audio always play as they are. off means no AI voice. Goes with --stops.
+                    The round's owner can change it on tac.so
   --timeout <s>     How long to wait for the pictures of --url (default ${CAPTURE_WAIT.timeoutMs / 1000}s, max ${CAPTURE_WAIT.maxTimeoutMs / 1000}s). Exit 6 when they are late
 
 A stop: { "screen": 1, "geometry": { "kind": "pin", "point": { "x": 0.42, "y": 0.18 } }, "text": "..." }
@@ -228,10 +238,12 @@ recordings have ${WALKTHROUGH_LIMITS.totalBytes / 1024 / 1024} MiB together. Pat
 Example:
   ${bin} walkthrough create --title "New checkout" --image checkout.png \\
     --stops '[{"geometry":{"kind":"pin","point":{"x":0.42,"y":0.18}},"text":"The total now updates as you type."}]'`,
-    'rounds reply': `Usage: ${bin} rounds reply <round> --summary <text> [--status addressed|needs_info|declined] [--from <version>] [--json]
+    'rounds reply': `Usage: ${bin} rounds reply <round> --summary <text> [--status addressed|needs_info|declined] [--from <version>] [--voice <name>|off] [--json]
 
 Posts what changed. Status defaults to addressed. Pass --from with the version you worked from once
-the round is past version 1. Only a person can approve a round.`,
+the round is past version 1. Only a person can approve a round.
+
+${listenHelp('reply')}`,
     queue: `Usage: ${bin} queue join --email <email>
 
 See ${bin} queue join --help.`,
@@ -371,6 +383,10 @@ function cursorFlag(parsed) {
     if (value !== undefined && !/^\d{1,15}$/.test(value))
         throw new AgentKitError('usage', '--after must be a cursor from an earlier wait or pull.');
     return value === undefined ? 0 : Number(value);
+}
+function voiceFlag(parsed) {
+    const value = one(parsed, 'voice');
+    return value === undefined ? undefined : assertVoice(value);
 }
 function collectionFlag(parsed) {
     const value = one(parsed, 'collection');
@@ -550,10 +566,10 @@ function parseJson(text, what) {
         throw new AgentKitError('usage', `${what} is not JSON.`);
     }
 }
-const WALKTHROUGH_FLAGS = { images: '--image', image: i => `--image number ${i + 1}`, markdown: '--markdown', document: i => `--markdown number ${i + 1}`, url: '--url', round: '--round', stops: '--stops', title: '--title', collection: '--collection' };
-function stopsCommand(bin, roundId, stops) {
+const WALKTHROUGH_FLAGS = { images: '--image', image: i => `--image number ${i + 1}`, markdown: '--markdown', document: i => `--markdown number ${i + 1}`, url: '--url', round: '--round', stops: '--stops', title: '--title', collection: '--collection', voice: '--voice' };
+function stopsCommand(bin, roundId, stops, voice) {
     const quoted = stops === undefined ? '<json-or-file>' : /^[\w./-]+$/.test(stops) ? stops : `'${stops.replaceAll("'", "'\\''")}'`;
-    return `${bin} walkthrough create --round ${roundId} --stops ${quoted}`;
+    return `${bin} walkthrough create --round ${roundId} --stops ${quoted}${voice === undefined ? '' : ` --voice ${voice}`}`;
 }
 const filedText = (asked, { collection }) => asked === undefined ? '' : collection === asked ? `\nCollection: ${asked}` : `\ntac.so did not put the round in collection ${asked}.`;
 const shellWord = (word) => (/^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`);
@@ -573,7 +589,7 @@ function watchNextText(bin, page, collection, statePath, once = false) {
     }
     return lines.join('\n');
 }
-function walkthroughText(bin, result, stops, collection) {
+function walkthroughText(bin, result, stops, collection, voice) {
     if (result.status === 'published') {
         const count = (n, what) => `${n} ${what}${n === 1 ? '' : 's'}`;
         const watchHint = collection ?? result.collection;
@@ -583,7 +599,7 @@ function walkthroughText(bin, result, stops, collection) {
         return `Walkthrough published: ${count(result.stops.length, 'stop')} on ${count(result.screens.length, result.screens.some(screen => screen.kind) ? 'screen' : 'picture')}.\n${result.url}\n` +
             `Only you can open it. Once you press Send, ${follow} returns your answers.`;
     }
-    const finish = stopsCommand(bin, result.round_id, stops);
+    const finish = stopsCommand(bin, result.round_id, stops, voice);
     return stops === undefined
         ? `Walkthrough opened. Its pictures are being taken.\n${result.url}\nLook at them with: ${bin} rounds inspect ${result.round_id} --download-screens <dir>\nThen add the stops with: ${finish}`
         : `The pictures are not there yet, so the stops are not on them.\n${result.url}\nAdd them in a minute with: ${finish}`;
@@ -691,7 +707,8 @@ export async function runCli(argv, io) {
                 const prompt = one(parsed, 'prompt');
                 if (prompt === undefined)
                     throw new AgentKitError('usage', 'ask needs --prompt <text>.');
-                const receipt = await (await client()).ask(roundId, prompt, parsed.flags.get('choice') ?? [], fromVersion(parsed));
+                const voice = voiceFlag(parsed);
+                const receipt = await (await client()).ask(roundId, prompt, parsed.flags.get('choice') ?? [], fromVersion(parsed), undefined, { voice });
                 print({ round_id: roundId, question: receipt }, `Question ${receipt.id} posted to round ${roundId}.`);
                 return EXIT.ok;
             }
@@ -899,14 +916,14 @@ export async function runCli(argv, io) {
             case 'walkthrough create': {
                 if (parsed.positionals.length)
                     throw new AgentKitError('usage', 'walkthrough create takes no arguments. Name each picture with --image.');
-                const stops = one(parsed, 'stops'), round = one(parsed, 'round'), collection = one(parsed, 'collection');
+                const voice = voiceFlag(parsed), stops = one(parsed, 'stops'), round = one(parsed, 'round'), collection = one(parsed, 'collection');
                 const timeoutMs = seconds(one(parsed, 'timeout'), 'timeout', CAPTURE_WAIT.timeoutMs, 0, CAPTURE_WAIT.maxTimeoutMs);
                 const plan = await planWalkthrough({
-                    images: parsed.flags.get('image')?.map(file => ({ path: file })), markdown: parsed.flags.get('markdown')?.map(file => ({ path: file })), url: one(parsed, 'url'), round: round === undefined ? undefined : roundReference(round), title: one(parsed, 'title'), collection,
+                    images: parsed.flags.get('image')?.map(file => ({ path: file })), markdown: parsed.flags.get('markdown')?.map(file => ({ path: file })), url: one(parsed, 'url'), round: round === undefined ? undefined : roundReference(round), title: one(parsed, 'title'), collection, voice,
                     stops: stops === undefined ? undefined : /^\s*[[{]/.test(stops) ? parseJson(stops, '--stops') : await readJsonFile(stops, 'stops', WALKTHROUGH_LIMITS.stopsFileBytes),
                 }, WALKTHROUGH_FLAGS);
                 const result = await sendWalkthrough(await client(), plan, { timeoutMs });
-                print(result.status === 'published' ? result : { ...result, next: stopsCommand(bin, result.round_id, stops) }, walkthroughText(bin, result, stops, collection) + filedText(collection, result));
+                print(result.status === 'published' ? result : { ...result, next: stopsCommand(bin, result.round_id, stops, plan.voice) }, walkthroughText(bin, result, stops, collection, plan.voice) + filedText(collection, result));
                 return result.status === 'capturing' && stops !== undefined ? EXIT.wait_timeout : EXIT.ok;
             }
             case 'queue join': {
@@ -1166,7 +1183,8 @@ export async function runCli(argv, io) {
                 const status = one(parsed, 'status') ?? 'addressed';
                 if (status !== 'addressed' && status !== 'needs_info' && status !== 'declined')
                     throw new AgentKitError('usage', '--status is addressed, needs_info or declined.');
-                const receipt = await (await client()).respond(roundId, summary, status, fromVersion(parsed));
+                const voice = voiceFlag(parsed);
+                const receipt = await (await client()).respond(roundId, summary, status, fromVersion(parsed), undefined, { voice });
                 print({ round_id: roundId, response: receipt }, `Response ${receipt.id} posted to round ${roundId}.`);
                 return EXIT.ok;
             }

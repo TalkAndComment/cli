@@ -6,6 +6,7 @@ import { AgentKitError, asAgentKitError, PRO_URL, SEAT_HELP } from './errors.js'
 import { boundedBytes, boundedRequest, isRecord, parseJsonBody } from './http.js';
 import { assertLabel } from './label.js';
 import { assertCollection, assertRoundId, checkCaptureTarget, COLLECTION_RULE, isCollection, resolveBaseUrl, resolveEdgeUrl, ROUND_ID } from './url-policy.js';
+import { assertVoice, VOICE_RULE, voiceField } from './voices.js';
 import { documentText, imageType, sizeText, WALKTHROUGH_LIMITS } from './walkthrough.js';
 export const EDGE_PATHS = {
     exchange: '/api/v3/auth/edge_token',
@@ -337,7 +338,7 @@ const REFUSALS = {
     invalid_upload: ['usage', 'tac.so rejected the screenshot upload. Send one PNG or baseline JPEG up to 10 MiB and a title up to 200 characters.'],
     invalid_url: ['usage', 'The screenshot URL must be a public https address, or left empty.'],
     invalid_note: ['usage', 'tac.so rejected the opening note. Keep text under 4,000 characters.'],
-    invalid_voice: ['usage', 'tac.so could not read the voice recording. Send an MP4 or WebM audio file up to 2 MiB and 60 seconds.'],
+    invalid_voice: ['usage', `tac.so refused the voice. ${VOICE_RULE}`],
     key_reused: ['round_closed', 'This Idempotency-Key belongs to another screenshot or note.'],
     invalid_stop: ['usage', 'tac.so refused a stop. Check its picture, place, text and recording.'],
     invalid_markdown: ['usage', `tac.so could not read a document. Send Markdown in UTF-8 that is not empty, up to ${sizeText(WALKTHROUGH_LIMITS.documentBytes)} and ${MAX_BLOCKS} blocks.`],
@@ -345,6 +346,7 @@ const REFUSALS = {
     unknown_screen: ['usage', 'The round has no such picture. talkandcomment rounds inspect lists the ones it has.'],
     invalid_collection: ['usage', COLLECTION_RULE],
 };
+const BAD_RECORDING = 'tac.so could not read the voice recording. Send an MP4 or WebM audio file up to 2 MiB and 60 seconds.';
 const cancelled = () => new AgentKitError('timeout', 'The request was cancelled.');
 function eitherSignal(a, b) {
     return a && b ? AbortSignal.any([a, b]) : (a ?? b);
@@ -451,9 +453,9 @@ export class EdgeClient {
         }, { ...this.http(MAX_EDGE_BYTES, signal), ...(form ? { timeoutMs: this.options.timeoutMs ?? SCREEN_TIMEOUT_MS } : {}) }), signal);
         if (result.status >= 200 && result.status < 300)
             return result;
-        throw this.edgeError(result);
+        throw this.edgeError(result, path);
     }
-    edgeError(result) {
+    edgeError(result, path) {
         let code = '';
         try {
             const body = JSON.parse(result.body);
@@ -492,6 +494,8 @@ export class EdgeClient {
         if (s === 400 && code === 'invalid_finding') {
             return new AgentKitError('usage', 'tac.so refused these findings (invalid_finding). Shorten them, and leave out addresses, links and keys: agents read each one as [redacted], which counts towards the size.', s);
         }
+        if (s === 400 && code === 'invalid_voice' && path === EDGE_PATHS.screenshot)
+            return new AgentKitError('usage', BAD_RECORDING, s);
         if ((s === 400 || s === 409 || s === 422) && Object.hasOwn(REFUSALS, code)) {
             const [kind, message] = REFUSALS[code];
             return new AgentKitError(kind, `${message}${suffix}`, s);
@@ -645,8 +649,8 @@ export class EdgeClient {
             throw new AgentKitError('too_large', `The screenshot upload is too large for tac.so. A picture can be up to ${MAX_SCREEN_BYTES / 1024 / 1024} MiB and a voice note up to ${WALKTHROUGH_LIMITS.recordingBytes / 1024 / 1024} MiB.`, 413);
         }
     }
-    async publishWalkthrough({ title, url, collection, screens, stops, recordings = [] }, signal) {
-        const { form, headers } = sealedForm({ ...newRound({ title, url, collection }), screens: screenDetails(screens), stops }, screens, recordings);
+    async publishWalkthrough({ title, url, collection, screens, stops, recordings = [], voice }, signal) {
+        const { form, headers } = sealedForm({ ...newRound({ title, url, collection }), ...voiceField(voice), screens: screenDetails(screens), stops }, screens, recordings);
         return this.publish('walkthrough', EDGE_PATHS.upload, form, { stops: stops.length, screens }, signal, headers);
     }
     async publishReview({ title, url, collection, screens, round, from }, signal) {
@@ -661,12 +665,14 @@ export class EdgeClient {
         const made = await this.publish('feedback', EDGE_PATHS.upload, form, { stops: 0, screens, ...(from === undefined ? {} : { roundId: round, version: from + 1 }) }, signal, headers);
         return { round_id: made.round_id, version: made.version, mode: made.mode, url: made.url, ...(made.collection === undefined ? {} : { collection: made.collection }), screens: made.screens };
     }
-    async addStops(roundId, version, stops, recordings = [], signal) {
+    async addStops(roundId, version, stops, recordings = [], signal, { voice } = {}) {
         assertRoundId(roundId);
-        const body = { expected_version: version, stops };
+        const body = { expected_version: version, ...voiceField(voice), stops };
         return this.publish('walkthrough', EDGE_PATHS.stops(roundId), recordings.length ? walkthroughForm(JSON.stringify(body), recordingFiles(recordings)) : body, { stops: stops.length, roundId, version }, signal);
     }
-    async captureWalkthrough(pageUrl, { title, collection, stops, recordings, timeoutMs, signal }) {
+    async captureWalkthrough(pageUrl, { title, collection, stops, recordings, voice, timeoutMs, signal }) {
+        if (voice !== undefined)
+            assertVoice(voice);
         const deadline = this.now() + timeoutMs;
         const either = eitherSignal(this.options.signal, signal);
         const round = await this.capture(pageUrl, title, signal, { walkthrough: true, collection });
@@ -676,7 +682,7 @@ export class EdgeClient {
                 if (snapshot?.state === 'failed')
                     throw new AgentKitError('capture_failed', `The page capture failed${snapshot.failure ? ` (${snapshot.failure})` : ''}.`);
                 if (screens.length && (!snapshot || snapshot.state === 'complete'))
-                    return { round, published: await this.addStops(round.id, version, stops, recordings, signal) };
+                    return { round, published: await this.addStops(round.id, version, stops, recordings, signal, { voice }) };
                 const remaining = deadline - this.now();
                 if (remaining <= 0)
                     return { round };
@@ -698,7 +704,7 @@ export class EdgeClient {
             throw bad('recapture receipt');
         return round;
     }
-    async ask(roundId, prompt, choices = [], from, signal) {
+    async ask(roundId, prompt, choices = [], from, signal, { voice } = {}) {
         assertRoundId(roundId);
         if (choices.length > LIMITS.choices)
             throw new AgentKitError('usage', `At most ${LIMITS.choices} choices.`);
@@ -706,6 +712,7 @@ export class EdgeClient {
             ...(from === undefined ? {} : revision(from)),
             prompt: boundedText(prompt, LIMITS.prompt, 'The prompt'),
             ...(choices.length ? { choices: choices.map(choice => boundedText(choice, LIMITS.choice, 'Each choice')) } : {}),
+            ...voiceField(voice),
         };
         return parseReceipt(this.json(await this.edge('POST', EDGE_PATHS.questions(roundId), body, signal)), 'question');
     }
@@ -754,9 +761,9 @@ export class EdgeClient {
                 throw cancelled();
         }
     }
-    async respond(roundId, summary, status = 'addressed', from, signal) {
+    async respond(roundId, summary, status = 'addressed', from, signal, { voice } = {}) {
         assertRoundId(roundId);
-        const body = { summary: boundedText(summary, LIMITS.summary, 'The summary'), status, ...(from === undefined ? {} : revision(from)) };
+        const body = { summary: boundedText(summary, LIMITS.summary, 'The summary'), ...voiceField(voice), status, ...(from === undefined ? {} : revision(from)) };
         return parseReceipt(this.json(await this.edge('POST', EDGE_PATHS.responses(roundId), body, signal)), 'response');
     }
 }

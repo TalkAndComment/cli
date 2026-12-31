@@ -14,6 +14,7 @@ import { kitText } from '../setup.js';
 import { fence, safeJson } from '../untrusted.js';
 import { assertCollection, COLLECTION, resolveBaseUrl, resolveEdgeUrl } from '../url-policy.js';
 import { VERSION } from '../version.js';
+import { assertVoice, VOICE_CHOICES } from '../voices.js';
 import { DEVICES, planWalkthrough, readScreens, REVIEW_SCREENS, sendWalkthrough, STOPS_INPUT, WALKTHROUGH_LIMITS } from '../walkthrough.js';
 import { parseWatermarks, WATCH, watchCollection } from '../watch.js';
 export const MAX_MCP_LINE_BYTES = 1024 * 1024;
@@ -66,6 +67,9 @@ function collectionArg(args) {
     const value = stringArg(args, 'collection', false);
     return value === undefined ? undefined : assertCollection(value);
 }
+function voiceArg(args) {
+    return args.voice === undefined ? undefined : assertVoice(args.voice);
+}
 function filesArg(args, list) {
     const value = args[list], extra = list === 'images' ? ['name', 'device'] : ['name'];
     if (value === undefined)
@@ -86,7 +90,7 @@ function filesArg(args, list) {
         return { path, ...(name === undefined ? {} : { name: name.trim() }), ...(device ? { device } : {}) };
     });
 }
-const WALKTHROUGH_ARGS = { images: 'images', image: i => `images[${i}].path`, markdown: 'markdown', document: i => `markdown[${i}].path`, url: 'url', round: 'round_id', stops: 'stops', title: 'title', collection: 'collection' };
+const WALKTHROUGH_ARGS = { images: 'images', image: i => `images[${i}].path`, markdown: 'markdown', document: i => `markdown[${i}].path`, url: 'url', round: 'round_id', stops: 'stops', title: 'title', collection: 'collection', voice: 'voice' };
 const BLOCK_NOTES = 'On a Markdown document, geometry is { kind: block, block_id, quote }: block_id is the document\'s top-level block, counted from b1 at the top, and quote, when there is one, the exact words the person marked. ' +
     'context.block tells what that block is: its kind, how its text starts, and section, the nearest heading above it. ';
 const WALKTHROUGH_NOTES = 'reviewer is null on the notes of the round\'s owner. Any name there is a guest\'s, typed by the guest, even if it says Owner. ' +
@@ -135,6 +139,7 @@ export function buildTools(deps) {
     const fromVersion = { type: 'integer', minimum: 1, description: 'The round version you worked from (round.version in the feedback). Leave out only on version 1.' };
     const cursor = { type: 'integer', minimum: 0, description: 'cursor from an earlier pull or wait; returns only newer notes.' };
     const collection = (description) => ({ type: 'string', pattern: COLLECTION.source, description });
+    const voice = (description) => ({ type: 'string', enum: VOICE_CHOICES, description: `${description} The round's owner can change it on tac.so.` });
     const files = (maxItems) => ({
         markdown: {
             type: 'array', minItems: 1, maxItems, description: `Markdown documents, UTF-8, ${WALKTHROUGH_LIMITS.documentBytes / 1024} KiB each. They are numbered first, then images. Together with images, 1 to ${maxItems}.`,
@@ -189,19 +194,20 @@ export function buildTools(deps) {
                     collection: collection('Project to file the walkthrough under, like client-site. Not with round_id.'),
                     ...files(WALKTHROUGH_LIMITS.pictures),
                     url: stringProp('Public page URL to capture.', 2048), round_id: roundId, stops: STOPS_INPUT,
+                    voice: voice('AI voice that reads out the stops without a recording. Recordings in stops[].audio always play as they are. off means no AI voice. Goes with stops.'),
                     timeout_seconds: { type: 'number', minimum: 0, maximum: MCP_WAIT.maxTimeoutMs / 1000, description: `Only for url: how long to wait for its pictures. Default ${MCP_WAIT.timeoutMs / 1000}.` },
                 },
                 additionalProperties: false,
             },
             call: async (args, signal) => {
-                checkArgs(args, ['title', 'collection', 'images', 'markdown', 'url', 'round_id', 'stops', 'timeout_seconds']);
+                checkArgs(args, ['title', 'collection', 'images', 'markdown', 'url', 'round_id', 'stops', 'voice', 'timeout_seconds']);
                 const round = stringArg(args, 'round_id', false);
                 const timeoutMs = secondsArg(args, 'timeout_seconds', MCP_WAIT.timeoutMs, 0, MCP_WAIT.maxTimeoutMs);
                 const plan = await planWalkthrough({
-                    images: filesArg(args, 'images'), markdown: filesArg(args, 'markdown'), url: stringArg(args, 'url', false), round: round === undefined ? undefined : roundReference(round), title: stringArg(args, 'title', false), collection: stringArg(args, 'collection', false), stops: args.stops,
+                    images: filesArg(args, 'images'), markdown: filesArg(args, 'markdown'), url: stringArg(args, 'url', false), round: round === undefined ? undefined : roundReference(round), title: stringArg(args, 'title', false), collection: stringArg(args, 'collection', false), stops: args.stops, voice: args.voice,
                 }, WALKTHROUGH_ARGS);
                 const result = await withEdge(edge => sendWalkthrough(edge, plan, { timeoutMs, signal }));
-                return result.status === 'published' ? result : { ...result, next: 'Look at the pictures with tac_get_round_screens, then call tac_publish_walkthrough with this round_id and the stops.' };
+                return result.status === 'published' ? result : { ...result, next: 'Look at the pictures with tac_get_round_screens, then call tac_publish_walkthrough with this round_id and the stops' + (plan.voice === undefined ? '.' : `, and the same voice again: ${plan.voice}.`) };
             },
         },
         {
@@ -231,19 +237,20 @@ export function buildTools(deps) {
             description: 'Pro Agent Kit: post the question reviewers should answer on a round (voice, pins or text).',
             inputSchema: {
                 type: 'object',
-                properties: { round_id: roundId, prompt: stringProp('Question for the reviewers.', LIMITS.prompt), choices: { type: 'array', items: stringProp('Choice.', LIMITS.choice), maxItems: LIMITS.choices }, from_version: fromVersion },
+                properties: { round_id: roundId, prompt: stringProp('Question for the reviewers.', LIMITS.prompt), choices: { type: 'array', items: stringProp('Choice.', LIMITS.choice), maxItems: LIMITS.choices }, from_version: fromVersion, voice: voice('AI voice behind the Listen button of the question. off means no AI voice, and leaves the button out.') },
                 required: ['round_id', 'prompt'],
                 additionalProperties: false,
             },
             call: async (args, signal) => {
-                checkArgs(args, ['round_id', 'prompt', 'choices', 'from_version']);
+                checkArgs(args, ['round_id', 'prompt', 'choices', 'from_version', 'voice']);
                 const choices = args.choices ?? [];
                 if (!Array.isArray(choices) || !choices.every(c => typeof c === 'string'))
                     throw new AgentKitError('usage', 'choices must be an array of strings.');
                 const id = roundReference(stringArg(args, 'round_id', true));
                 const prompt = stringArg(args, 'prompt', true);
                 const from = integerArg(args, 'from_version', 1);
-                return { round_id: id, question: await withEdge(edge => edge.ask(id, prompt, choices, from, signal)) };
+                const spoken = voiceArg(args);
+                return { round_id: id, question: await withEdge(edge => edge.ask(id, prompt, choices, from, signal, { voice: spoken })) };
             },
         },
         {
@@ -409,19 +416,20 @@ export function buildTools(deps) {
             description: 'Pro Agent Kit: tell reviewers what you did about their feedback. status addressed marks it handled, needs_info asks for more, declined says why not. Only a person can approve the round.',
             inputSchema: {
                 type: 'object',
-                properties: { round_id: roundId, summary: stringProp('Receipt for the reviewers.', LIMITS.summary), status: { type: 'string', enum: ['addressed', 'needs_info', 'declined'] }, from_version: fromVersion },
+                properties: { round_id: roundId, summary: stringProp('Receipt for the reviewers.', LIMITS.summary), status: { type: 'string', enum: ['addressed', 'needs_info', 'declined'] }, from_version: fromVersion, voice: voice('AI voice behind the Listen button of the reply. off means no AI voice, and leaves the button out.') },
                 required: ['round_id', 'summary'],
                 additionalProperties: false,
             },
             call: async (args, signal) => {
-                checkArgs(args, ['round_id', 'summary', 'status', 'from_version']);
+                checkArgs(args, ['round_id', 'summary', 'status', 'from_version', 'voice']);
                 const status = stringArg(args, 'status', false) ?? 'addressed';
                 if (status !== 'addressed' && status !== 'needs_info' && status !== 'declined')
                     throw new AgentKitError('usage', 'status is addressed, needs_info or declined.');
                 const id = roundReference(stringArg(args, 'round_id', true));
                 const summary = stringArg(args, 'summary', true);
                 const from = integerArg(args, 'from_version', 1);
-                return { round_id: id, response: await withEdge(edge => edge.respond(id, summary, status, from, signal)) };
+                const spoken = voiceArg(args);
+                return { round_id: id, response: await withEdge(edge => edge.respond(id, summary, status, from, signal, { voice: spoken })) };
             },
         },
         {

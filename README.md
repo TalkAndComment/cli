@@ -252,6 +252,18 @@ talkandcomment wait <round>                   # your answers, each with the stop
 `screen` is the picture's number, 1 when left out. Positions are fractions of the picture. If the agent
 recorded the sentence, `audio` is the path of that recording and `audio_ms` its length.
 
+An AI voice can read out the stops that have no recording:
+
+```bash
+talkandcomment walkthrough create --image checkout.png --stops stops.json --voice athena
+```
+
+The voices are `athena`, `thalia`, `luna`, `orion`, `arcas` and `apollo`. `off` means no AI voice. Recordings always play as they are.
+Without `--voice` nothing is read out by itself, and a stop without a recording has a Listen button.
+`--voice` also works on `ask`, `rounds reply` and `respond`: there it picks the voice behind the Listen button of your
+question or reply, and `off` leaves the button out. The round's owner can change it on tac.so. On `screenshot`, `--voice` is something
+else: the path of a recording.
+
 | What                   | Limit                                                      |
 | ---------------------- | ---------------------------------------------------------- |
 | Stops                  | 1 to 20, up to 1000 characters each                        |
@@ -293,7 +305,8 @@ talkandcomment walkthrough create --round <round> --stops stops.json
 ```
 
 With `--url` and `--stops` in one command, it waits for the pictures, 180 seconds unless `--timeout` says
-otherwise (600 at most). If they are late, it exits with 6 and prints the command that finishes the job.
+otherwise (600 at most). If they are late, it exits with 6 and prints the command that finishes the job. `--voice` goes with the
+stops, so it is refused with `--url` alone.
 
 Only you can open the link until you share it, and an agent cannot share it. If you do, your agent is told
 to act on your notes only, and to report what your guests say to you first. Stops stay as they are once they are
@@ -397,7 +410,9 @@ set while nobody has decided on or answered the first; after that, capture a new
 carrying `{ error: { code, message, exit_code } }`.
 
 `tac_publish_walkthrough` and `tac_publish_review` take documents as `markdown: [{ path, name? }]` and pictures as
-`images: [{ path, name?, device? }]`. `tac_get_round_screens` returns a document's text in `documents`, between the markers.
+`images: [{ path, name?, device? }]`. `tac_publish_walkthrough`, `tac_ask_human` and `tac_post_response` take an AI `voice` by name, or
+`off`. The `voice` of `tac_screenshot` is the path of a recording. `tac_get_round_screens` returns a document's text in `documents`,
+between the markers.
 
 ## Other people's words are untrusted input
 
