@@ -2,31 +2,35 @@ import { constants } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
 import path from 'node:path';
 import { parseGeometry } from './artifact.js';
-import { text } from './engine.js';
+import { BLOCK_INPUT, blockSpot, text } from './engine.js';
 import { AgentKitError } from './errors.js';
 import { isRecord } from './http.js';
 import { assertCollection, ROUND_ID } from './url-policy.js';
 const MIB = 1024 * 1024;
 export const WALKTHROUGH_LIMITS = {
-    stops: 20, text: 1000, pictures: 4, pictureBytes: 10 * MIB, totalBytes: 16 * MIB, recordingBytes: 2 * MIB, recordingMs: 60_000, minRecordingMs: 100, name: 40, stopsFileBytes: 256 * 1024,
+    stops: 20, text: 1000, pictures: 4, pictureBytes: 10 * MIB, documentBytes: 128 * 1024, totalBytes: 16 * MIB, recordingBytes: 2 * MIB, recordingMs: 60_000, minRecordingMs: 100, name: 40, stopsFileBytes: 256 * 1024,
 };
+export const REVIEW_SCREENS = 2;
+export const sizeText = (bytes) => (bytes < MIB ? `${bytes / 1024} KiB` : `${bytes / MIB} MiB`);
 const CAPTURED_PICTURES = 2;
 export const DEVICES = ['desktop', 'phone'];
 const usage = (message) => new AgentKitError('usage', message);
 const STOP_FIELDS = ['screen', 'screen_id', 'geometry', 'text', 'audio', 'audio_ms'];
 function place(value, what) {
     if (isRecord(value) && value.kind === 'drawing')
-        throw usage(`${what} is a pin or a region. Drawings are not for stops.`);
+        throw usage(`${what} is a pin, a region or a block. Drawings are not for stops.`);
+    if (isRecord(value) && value.kind === 'block')
+        return blockSpot(value, what);
     let parsed = null;
     try {
         parsed = parseGeometry(isRecord(value) && value.kind === 'region' && isRecord(value.rect) ? { kind: 'region', ...value.rect } : value);
     }
     catch { }
-    if (!parsed || parsed.kind === 'drawing')
-        throw usage(`${what} is a pin or region inside the picture, in fractions of it from 0 to 1.`);
+    if (parsed?.kind !== 'pin' && parsed?.kind !== 'region')
+        throw usage(`${what} is a pin or region inside the picture, in fractions of it from 0 to 1, or a block of a document.`);
     return parsed;
 }
-export function readStops(input, { screens = WALKTHROUGH_LIMITS.pictures, ids = true } = {}) {
+export function readStops(input, { screens = WALKTHROUGH_LIMITS.pictures, documents, ids = true } = {}) {
     const list = isRecord(input) ? input.stops : input;
     if (!Array.isArray(list))
         throw usage('Stops are a JSON list, or an object with a "stops" list.');
@@ -41,15 +45,20 @@ export function readStops(input, { screens = WALKTHROUGH_LIMITS.pictures, ids = 
         const { screen, screen_id, audio, audio_ms } = raw;
         if (screen_id !== undefined) {
             if (!ids)
-                throw usage(`${at('screen_id')} is for a round that has its pictures already. Use screen, the picture's number.`);
+                throw usage(`${at('screen_id')} is for a round that has its pictures already. Use screen, the number of the picture or document.`);
             if (screen !== undefined)
                 throw usage(`${at('screen_id')} and screen both name the picture. Use one.`);
             if (typeof screen_id !== 'string' || !ROUND_ID.test(screen_id))
                 throw usage(`${at('screen_id')} must be a screen id from rounds inspect.`);
         }
         if (screen !== undefined && (typeof screen !== 'number' || !Number.isSafeInteger(screen) || screen < 1 || screen > screens))
-            throw usage(`${at('screen')} is the number of a picture, from 1 to ${screens}.`);
-        const stop = { ...(typeof screen_id === 'string' ? { screen_id } : { screen: typeof screen === 'number' ? screen : 1 }), geometry: place(raw.geometry, at('geometry')), text: text(raw.text, at('text'), WALKTHROUGH_LIMITS.text) };
+            throw usage(`${at('screen')} is the number of a picture or document, from 1 to ${screens}.`);
+        const number = typeof screen === 'number' ? screen : 1, geometry = place(raw.geometry, at('geometry'));
+        const onDocument = documents === undefined ? undefined : number <= documents;
+        if (onDocument !== undefined && onDocument !== (geometry.kind === 'block')) {
+            throw usage(`${at('geometry')} is a ${geometry.kind}, but screen ${number} is a ${onDocument ? 'document, where only a block goes' : 'picture, where only a pin or region goes'}. Documents are numbered first, then pictures.`);
+        }
+        const stop = { ...(typeof screen_id === 'string' ? { screen_id } : { screen: number }), geometry, text: text(raw.text, at('text'), WALKTHROUGH_LIMITS.text) };
         if (audio === undefined && audio_ms === undefined)
             return stop;
         if (audio === undefined || audio_ms === undefined)
@@ -69,20 +78,22 @@ export const STOPS_INPUT = {
     items: {
         type: 'object', additionalProperties: false, required: ['geometry', 'text'],
         properties: {
-            screen: { type: 'integer', minimum: 1, maximum: WALKTHROUGH_LIMITS.pictures, description: 'Number of the picture, from 1, in the order of images. For a captured url, 1 is desktop and 2 is phone. Left out, it is 1.' },
+            screen: { type: 'integer', minimum: 1, maximum: WALKTHROUGH_LIMITS.pictures, description: 'Number of the screen, from 1: first the documents of markdown in their order, then the pictures of images in theirs. For a captured url, 1 is desktop and 2 is phone. Left out, it is 1.' },
             screen_id: words('With round_id only: the screen id from tac_get_round_screens, in place of screen.', 64),
             geometry: {
                 type: 'object',
-                description: 'The exact spot, as fractions of the picture\'s width and height from the top left. Use kind "pin" with point { x, y }, or kind "region" with x, y, width, height.',
+                description: 'The exact spot. On a picture, as fractions of its width and height from the top left: kind "pin" with point { x, y }, or kind "region" with x, y, width, height. ' +
+                    'On a document: kind "block". Give the exact words in quote; block_id is optional, the server resolves it.',
                 required: ['kind'],
                 additionalProperties: false,
                 properties: {
-                    kind: { type: 'string', enum: ['pin', 'region'] },
+                    kind: { type: 'string', enum: ['pin', 'region', 'block'] },
                     point: { type: 'object', properties: { x: fraction, y: fraction }, required: ['x', 'y'], additionalProperties: false },
                     x: fraction,
                     y: fraction,
                     width: fraction,
                     height: fraction,
+                    ...BLOCK_INPUT,
                 },
             },
             text: words('What the owner hears and reads here. One or two short sentences.', WALKTHROUGH_LIMITS.text),
@@ -98,6 +109,16 @@ export function imageType(bytes) {
 export function audioType(bytes) {
     return starts(bytes, [0x66, 0x74, 0x79, 0x70], 4) ? 'audio/mp4' : starts(bytes, [0x1a, 0x45, 0xdf, 0xa3]) ? 'audio/webm' : null;
 }
+export function documentText(bytes) {
+    try {
+        const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+        return text.trim() && !text.includes('\0') ? text : null;
+    }
+    catch {
+        return null;
+    }
+}
+const fileName = (file) => path.basename(file).slice(0, WALKTHROUGH_LIMITS.name).replace(/[\ud800-\udbff]$/, '').trim();
 function checkFile(stats, what, maxBytes) {
     if (stats.isSymbolicLink())
         throw usage(`${what} is a link. Name the file it points to.`);
@@ -106,7 +127,7 @@ function checkFile(stats, what, maxBytes) {
     if (stats.size === 0n)
         throw usage(`${what} is empty.`);
     if (stats.size > maxBytes)
-        throw usage(`${what} is over ${maxBytes / MIB} MiB.`);
+        throw usage(`${what} is over ${sizeText(maxBytes)}.`);
 }
 export async function readLocal(input, what, maxBytes) {
     if (!input.trim())
@@ -146,7 +167,7 @@ export async function readLocal(input, what, maxBytes) {
         throw usage(error.code === 'ENOENT' ? `${what} does not exist.` : `${what} could not be read.`);
     }
 }
-async function readFiles(images, drafts, names) {
+async function readFiles(documents, images, drafts, names) {
     const screens = [], stops = [], recordings = [];
     let left = WALKTHROUGH_LIMITS.totalBytes;
     const read = async (file, what, maxBytes, type, kinds) => {
@@ -155,9 +176,12 @@ async function readFiles(images, drafts, names) {
         if (!mime)
             throw usage(`${what} is not ${kinds}.`);
         if ((left -= bytes.length) < 0)
-            throw usage(`The pictures and recordings are over ${WALKTHROUGH_LIMITS.totalBytes / MIB} MiB together.`);
+            throw usage(`The files are over ${WALKTHROUGH_LIMITS.totalBytes / MIB} MiB together.`);
         return { bytes, mime };
     };
+    for (const [i, { path: file, name = fileName(file) }] of documents.entries()) {
+        screens.push({ ...await read(file, names.document(i), WALKTHROUGH_LIMITS.documentBytes, bytes => (documentText(bytes) === null ? null : 'text/markdown'), 'a document: UTF-8 text with something in it'), ...(name ? { name } : {}) });
+    }
     for (const [i, { path: file, name, device }] of images.entries()) {
         screens.push({ ...await read(file, names.image(i), WALKTHROUGH_LIMITS.pictureBytes, imageType, 'a PNG or JPEG picture'), ...(name === undefined ? {} : { name }), ...(device === undefined ? {} : { device }) });
     }
@@ -168,11 +192,12 @@ async function readFiles(images, drafts, names) {
     }
     return { screens, stops, recordings };
 }
-export async function planWalkthrough({ images, url, round, title, collection, stops: input }, names) {
-    if ([images, url, round].filter(each => each !== undefined).length !== 1)
-        throw usage(`A walkthrough takes exactly one of ${names.images}, ${names.url} and ${names.round}.`);
-    if (images && (images.length < 1 || images.length > WALKTHROUGH_LIMITS.pictures))
-        throw usage(`${names.images} takes 1 to ${WALKTHROUGH_LIMITS.pictures} pictures.`);
+export async function planWalkthrough({ images, markdown, url, round, title, collection, stops: input }, names) {
+    const files = images ?? markdown, documents = markdown?.length ?? 0, count = documents + (images?.length ?? 0);
+    if ([files, url, round].filter(each => each !== undefined).length !== 1)
+        throw usage(`A walkthrough takes exactly one of ${names.images}, ${names.url} and ${names.round}. ${names.markdown} can stand in for ${names.images} or go with it.`);
+    if (files && (count < 1 || count > WALKTHROUGH_LIMITS.pictures))
+        throw usage(`${names.images} takes 1 to ${WALKTHROUGH_LIMITS.pictures} pictures, and the documents of ${names.markdown} count as pictures.`);
     if (round !== undefined && title !== undefined)
         throw usage(`${names.title} is for a new walkthrough. This round has its title already.`);
     if (round !== undefined && collection !== undefined)
@@ -181,12 +206,18 @@ export async function planWalkthrough({ images, url, round, title, collection, s
         assertCollection(collection);
     if (input === undefined && url === undefined)
         throw usage(`${names.stops} is missing. Only ${names.url} works without it.`);
-    const drafts = input === undefined ? undefined : readStops(input, images ? { screens: images.length, ids: false } : url === undefined ? {} : { screens: CAPTURED_PICTURES, ids: false });
-    const { screens, stops, recordings } = await readFiles(images ?? [], drafts ?? [], names);
+    const drafts = input === undefined ? undefined : readStops(input, files ? { screens: count, documents, ids: false } : url === undefined ? {} : { screens: CAPTURED_PICTURES, documents: 0, ids: false });
+    const { screens, stops, recordings } = await readFiles(markdown ?? [], images ?? [], drafts ?? [], names);
     return {
-        source: url !== undefined ? { kind: 'url', url } : round !== undefined ? { kind: 'round', round } : { kind: 'images', screens },
+        source: url !== undefined ? { kind: 'url', url } : round !== undefined ? { kind: 'round', round } : { kind: 'files', screens },
         ...(title === undefined ? {} : { title }), ...(collection === undefined ? {} : { collection }), ...(drafts ? { stops } : {}), recordings,
     };
+}
+export async function readScreens({ markdown = [], images = [] }, names) {
+    const count = markdown.length + images.length;
+    if (count < 1 || count > REVIEW_SCREENS)
+        throw usage(`A review takes 1 to ${REVIEW_SCREENS} screens, ${names.markdown} and ${names.images} together.`);
+    return (await readFiles(markdown, images, [], names)).screens;
 }
 export async function sendWalkthrough(edge, { source, title, collection, stops, recordings }, { timeoutMs, signal }) {
     if (source.kind === 'url') {
@@ -195,7 +226,7 @@ export async function sendWalkthrough(edge, { source, title, collection, stops, 
             : { round: await edge.capture(source.url, title, signal, { walkthrough: true, collection }), published: undefined };
         return published ? { status: 'published', ...published } : { status: 'capturing', round_id: round.id, version: round.version ?? 1, mode: 'walkthrough', url: round.url, ...(round.collection ? { collection: round.collection } : {}) };
     }
-    if (source.kind === 'images')
+    if (source.kind === 'files')
         return { status: 'published', ...await edge.publishWalkthrough({ title, collection, screens: source.screens, stops: stops ?? [], recordings }, signal) };
     const { round } = await edge.roundDetail(source.round, signal);
     return { status: 'published', ...await edge.addStops(round.id, round.version ?? 1, stops ?? [], recordings, signal) };

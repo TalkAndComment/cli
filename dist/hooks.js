@@ -353,7 +353,7 @@ export async function evaluateStopPrompt(options) {
     await writeHookState(file, { version: 1, dirty: [], lastPromptedAt: now });
     const sample = plainText(dirty.slice(0, 2).join(', ')).replace(/[\r\n\t]+/g, ' ').trim();
     const count = dirty.length;
-    const message = `UI changed (${count} file${count === 1 ? '' : 's'}, e.g. ${sample}). Want a tac.so walkthrough (tac_publish_walkthrough) or screenshot (tacso screenshot <file>) before closing?`;
+    const message = `UI changed (${count} file${count === 1 ? '' : 's'}, e.g. ${sample}). Want a tac.so walkthrough (tac_publish_walkthrough) or screenshot (${options.bin} screenshot <file>) before closing?`;
     const output = options.json
         ? safeJson({ action: 'prompt', files: dirty, message })
         : options.client === 'claude' || options.client === 'cursor'

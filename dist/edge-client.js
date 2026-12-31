@@ -6,7 +6,7 @@ import { AgentKitError, asAgentKitError, PRO_URL, SEAT_HELP } from './errors.js'
 import { boundedBytes, boundedRequest, isRecord, parseJsonBody } from './http.js';
 import { assertLabel } from './label.js';
 import { assertCollection, assertRoundId, checkCaptureTarget, COLLECTION_RULE, isCollection, resolveBaseUrl, resolveEdgeUrl, ROUND_ID } from './url-policy.js';
-import { imageType, WALKTHROUGH_LIMITS } from './walkthrough.js';
+import { documentText, imageType, sizeText, WALKTHROUGH_LIMITS } from './walkthrough.js';
 export const EDGE_PATHS = {
     exchange: '/api/v3/auth/edge_token',
     rounds: '/api/agent/rounds',
@@ -25,6 +25,8 @@ export const EDGE_PATHS = {
 export const PERSONAL_KEY = /^tac_pk_[A-Za-z0-9_-]{43}$/;
 const JWT = /^[A-Za-z0-9_-]{1,2048}\.[A-Za-z0-9_-]{1,4096}\.[A-Za-z0-9_-]{1,1024}$/;
 const CODE = /^[a-z_]{1,40}$/;
+const SHA256 = /^[0-9a-f]{64}$/;
+const MAX_BLOCKS = 2000;
 const MAX_EDGE_BYTES = 1024 * 1024;
 export const MAX_SCREEN_BYTES = 10 * 1024 * 1024;
 const SCREEN_TIMEOUT_MS = 60_000;
@@ -173,7 +175,12 @@ function parseScreen(asset) {
     if (!isRecord(asset) || typeof asset.id !== 'string' || !ROUND_ID.test(asset.id) || typeof asset.revision_id !== 'string' || !ROUND_ID.test(asset.revision_id) ||
         (asset.device !== 'desktop' && asset.device !== 'phone') || !viewport)
         throw bad('screen');
-    return { id: asset.id, device: asset.device, viewport, revision_id: asset.revision_id };
+    const { kind, sha256, blocks } = asset, screen = { id: asset.id, device: asset.device, viewport, revision_id: asset.revision_id };
+    if (kind === undefined || kind === 'image')
+        return screen;
+    if (kind !== 'markdown' || typeof sha256 !== 'string' || !SHA256.test(sha256) || typeof blocks !== 'number' || !Number.isSafeInteger(blocks) || blocks < 1 || blocks > MAX_BLOCKS)
+        throw bad('document');
+    return { ...screen, kind, sha256, blocks };
 }
 function parseStopRef(value) {
     if (!isRecord(value) || typeof value.id !== 'string' || !ROUND_ID.test(value.id) || !isStopIndex(value.index) ||
@@ -206,18 +213,22 @@ function parseDetail(value) {
         ...(stops ? { stops: stops.map(parseStop) } : {}),
     };
 }
-function parsePublished(value, sent) {
-    if (!isRecord(value) || value.mode !== 'walkthrough' || !Array.isArray(value.screens) || !Array.isArray(value.stops))
-        throw bad('walkthrough');
-    const { id, collection } = parseRound(value.round), version = safeInt(value.version, 'walkthrough version');
+function parsePublished(value, mode, sent) {
+    if (!isRecord(value) || value.mode !== mode || !Array.isArray(value.screens) || !Array.isArray(value.stops))
+        throw bad(mode);
+    const { id, collection, origin } = parseRound(value.round), version = safeInt(value.version, 'version');
     if (value.round_id !== id || value.url !== roundUrl(id) || version < 1 || (sent.roundId ?? id) !== id || (sent.version ?? version) !== version)
-        throw bad('walkthrough');
-    if (value.stops.length !== sent.stops || !value.screens.length || value.screens.length > WALKTHROUGH_LIMITS.pictures || value.screens.length !== (sent.screens ?? value.screens.length))
+        throw bad(mode);
+    if (mode === 'feedback' && origin)
+        throw bad('kind of round');
+    if (value.stops.length !== sent.stops || !value.screens.length || value.screens.length > WALKTHROUGH_LIMITS.pictures || value.screens.length !== (sent.screens ?? value.screens).length)
         throw bad('number of stops or pictures');
     const screens = value.screens.map(parseScreen), stops = value.stops.map(parseStopRef);
+    if (sent.screens?.some(({ mime }, i) => (mime === 'text/markdown') !== (screens[i].kind === 'markdown')))
+        throw bad('kind of screen');
     if (stops.some((stop, i) => stop.index !== i + 1 || !screens.some(screen => screen.id === stop.screen_id)))
         throw bad('stop');
-    return { round_id: id, version, mode: 'walkthrough', url: roundUrl(id), ...(collection ? { collection } : {}), screens, stops };
+    return { round_id: id, version, mode, url: roundUrl(id), ...(collection ? { collection } : {}), screens, stops };
 }
 function parseScreenshot(value) {
     if (!isRecord(value))
@@ -236,6 +247,18 @@ function walkthroughForm(json, files) {
     for (const { field, mime, bytes } of files)
         form.append(field, new Blob([bytes], { type: mime }), `${field}.${mime.slice(mime.indexOf('/') + 1)}`);
     return form;
+}
+const newRound = ({ title, url, collection }) => ({
+    ...(title === undefined ? {} : { title: boundedText(title, LIMITS.title, 'The title') }), ...(url === undefined ? {} : { url: checkCaptureTarget(url) }),
+    ...(collection === undefined ? {} : { collection: assertCollection(collection) }),
+});
+const screenDetails = (screens) => screens.map(screen => (screen.mime === 'text/markdown' ? { kind: 'markdown', name: screen.name } : { name: screen.name, device: screen.device }));
+function sealedForm(details, screens, recordings = []) {
+    const json = JSON.stringify(details);
+    const files = [...screens.map(({ mime, bytes }, i) => ({ field: `screen-${i + 1}`, mime, bytes })), ...recordingFiles(recordings)], hash = createHash('sha256').update(json);
+    for (const { field, mime, bytes } of files)
+        hash.update(`\n${field} ${mime} ${bytes.length}\n`).update(bytes);
+    return { form: walkthroughForm(json, files), headers: { 'Idempotency-Key': `tac-${hash.digest('hex')}` } };
 }
 const epochIso = (value) => typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value < 1e11 ? new Date(value * 1000).toISOString() : null;
 const positiveInt = (value) => (typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : null);
@@ -306,6 +329,7 @@ export async function sleepFor(ms, signal) {
 const REFUSALS = {
     stops_exist: ['round_closed', 'This walkthrough already has other stops, and they stay as they are. Publish a new walkthrough.'],
     walkthrough_published: ['round_closed', 'The stops of a walkthrough belong to its pictures, so there is no new version of it. Publish a new walkthrough.'],
+    source_mismatch: ['round_closed', 'This round does not take its next version this way. One opened with tac_publish_review takes it from there, and a captured page from a recapture.'],
     capture_pending: ['round_closed', 'The pictures are not there yet. Send the stops again in a minute.'],
     not_agent_walkthrough: ['round_closed', 'Stops go only on a walkthrough that an agent opened. Publish a new walkthrough.'],
     round_has_notes: ['round_closed', 'Someone already left a note on this walkthrough, so it takes no stops. Publish a new walkthrough.'],
@@ -316,6 +340,8 @@ const REFUSALS = {
     invalid_voice: ['usage', 'tac.so could not read the voice recording. Send an MP4 or WebM audio file up to 2 MiB and 60 seconds.'],
     key_reused: ['round_closed', 'This Idempotency-Key belongs to another screenshot or note.'],
     invalid_stop: ['usage', 'tac.so refused a stop. Check its picture, place, text and recording.'],
+    invalid_markdown: ['usage', `tac.so could not read a document. Send Markdown in UTF-8 that is not empty, up to ${sizeText(WALKTHROUGH_LIMITS.documentBytes)} and ${MAX_BLOCKS} blocks.`],
+    unknown_block: ['usage', 'A document has no such block. Give the exact words of one block in quote. If several blocks have them, add block_id.'],
     unknown_screen: ['usage', 'The round has no such picture. talkandcomment rounds inspect lists the ones it has.'],
     invalid_collection: ['usage', COLLECTION_RULE],
 };
@@ -525,6 +551,20 @@ export class EdgeClient {
             throw bad('picture');
         return { mime, bytes: result.bytes };
     }
+    async downloadDocument(roundId, screenId, { maxBytes = WALKTHROUGH_LIMITS.documentBytes, expectedSha256, signal } = {}) {
+        assertRoundId(roundId);
+        if (!ROUND_ID.test(screenId))
+            throw new AgentKitError('usage', 'A screen id comes from rounds inspect.');
+        const result = await this.signed(token => boundedBytes(`${this.edgeUrl}${EDGE_PATHS.asset(roundId, screenId)}`, { method: 'GET', headers: { Authorization: `Bearer ${token}`, Accept: 'text/plain' }, redirect: 'error' }, this.http(Math.min(maxBytes, WALKTHROUGH_LIMITS.documentBytes), signal)), signal);
+        if (result.status !== 200)
+            throw this.edgeError({ ...result, body: new TextDecoder().decode(result.bytes.subarray(0, 4096)) });
+        if (expectedSha256 !== undefined && createHash('sha256').update(result.bytes).digest('hex') !== expectedSha256)
+            throw bad('document');
+        const text = documentText(result.bytes);
+        if (text === null)
+            throw bad('document');
+        return text;
+    }
     async postEnginePass(roundId, pass, { replace = false, signal } = {}) {
         assertRoundId(roundId);
         const key = createHash('sha256').update(JSON.stringify([roundId, pass])).digest('hex');
@@ -544,15 +584,15 @@ export class EdgeClient {
             throw bad('kind of round');
         return round;
     }
-    async publish(path, payload, sent, signal, headers) {
+    async publish(mode, path, payload, sent, signal, headers) {
         try {
-            return parsePublished(this.json(await this.edge('POST', path, payload, signal, headers)), sent);
+            return parsePublished(this.json(await this.edge('POST', path, payload, signal, headers)), mode, sent);
         }
         catch (error) {
             if (!(error instanceof AgentKitError) || error.status !== 413)
                 throw error;
-            const { pictureBytes, recordingBytes, totalBytes } = WALKTHROUGH_LIMITS, mib = (bytes) => `${bytes / 1024 / 1024} MiB`;
-            throw new AgentKitError('too_large', `The walkthrough is too large for tac.so. A picture can have ${mib(pictureBytes)}, a recording ${mib(recordingBytes)}, and all of them ${mib(totalBytes)} together. A picture with very many pixels, like a long page, is refused too.`, 413);
+            const { documentBytes, pictureBytes, recordingBytes, totalBytes } = WALKTHROUGH_LIMITS;
+            throw new AgentKitError('too_large', `The upload is too large for tac.so. A document can have ${sizeText(documentBytes)}, a picture ${sizeText(pictureBytes)}, a recording ${sizeText(recordingBytes)}, and all of them ${sizeText(totalBytes)} together. A picture with very many pixels, like a long page, is refused too.`, 413);
         }
     }
     async screenshot({ picture, title, url, collection, note, voice }, signal) {
@@ -606,19 +646,25 @@ export class EdgeClient {
         }
     }
     async publishWalkthrough({ title, url, collection, screens, stops, recordings = [] }, signal) {
-        const json = JSON.stringify({
-            ...(title === undefined ? {} : { title: boundedText(title, LIMITS.title, 'The title') }), ...(url === undefined ? {} : { url: checkCaptureTarget(url) }),
-            ...(collection === undefined ? {} : { collection: assertCollection(collection) }), screens: screens.map(({ name, device }) => ({ name, device })), stops,
-        });
-        const files = [...screens.map(({ mime, bytes }, i) => ({ field: `screen-${i + 1}`, mime, bytes })), ...recordingFiles(recordings)], hash = createHash('sha256').update(json);
-        for (const { field, mime, bytes } of files)
-            hash.update(`\n${field} ${mime} ${bytes.length}\n`).update(bytes);
-        return this.publish(EDGE_PATHS.upload, walkthroughForm(json, files), { stops: stops.length, screens: screens.length }, signal, { 'Idempotency-Key': `tac-${hash.digest('hex')}` });
+        const { form, headers } = sealedForm({ ...newRound({ title, url, collection }), screens: screenDetails(screens), stops }, screens, recordings);
+        return this.publish('walkthrough', EDGE_PATHS.upload, form, { stops: stops.length, screens }, signal, headers);
+    }
+    async publishReview({ title, url, collection, screens, round, from }, signal) {
+        if (round === undefined && from !== undefined)
+            throw new AgentKitError('usage', 'A version goes with the round it is on. Name the round too, or leave the version out to open a new one.');
+        if (round !== undefined && (title !== undefined || url !== undefined || collection !== undefined))
+            throw new AgentKitError('usage', 'A title, url or collection is for a new review. This round has its own already.');
+        if (round !== undefined && from === undefined)
+            throw new AgentKitError('usage', 'The next version of a round needs the version it replaces, the one you worked from.');
+        const place = round === undefined || from === undefined ? newRound({ title, url, collection }) : { round_id: assertRoundId(round), ...revision(from) };
+        const { form, headers } = sealedForm({ mode: 'feedback', ...place, screens: screenDetails(screens) }, screens);
+        const made = await this.publish('feedback', EDGE_PATHS.upload, form, { stops: 0, screens, ...(from === undefined ? {} : { roundId: round, version: from + 1 }) }, signal, headers);
+        return { round_id: made.round_id, version: made.version, mode: made.mode, url: made.url, ...(made.collection === undefined ? {} : { collection: made.collection }), screens: made.screens };
     }
     async addStops(roundId, version, stops, recordings = [], signal) {
         assertRoundId(roundId);
         const body = { expected_version: version, stops };
-        return this.publish(EDGE_PATHS.stops(roundId), recordings.length ? walkthroughForm(JSON.stringify(body), recordingFiles(recordings)) : body, { stops: stops.length, roundId, version }, signal);
+        return this.publish('walkthrough', EDGE_PATHS.stops(roundId), recordings.length ? walkthroughForm(JSON.stringify(body), recordingFiles(recordings)) : body, { stops: stops.length, roundId, version }, signal);
     }
     async captureWalkthrough(pageUrl, { title, collection, stops, recordings, timeoutMs, signal }) {
         const deadline = this.now() + timeoutMs;

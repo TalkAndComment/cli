@@ -2,9 +2,26 @@ import { AgentKitError } from './errors.js';
 import { HOOK_CLIENTS, parseHookMode } from './hooks.js';
 import { assertCollection } from './url-policy.js';
 export const MCP_CLIENTS = ['claude', 'cursor', 'codex', 'omp', 'antigravity', 'vscode', 'windsurf', 'json'];
+export function invokedBin(started, script) {
+    const name = started?.split(/[\\/]/).at(-1)?.replace(/\.\w+$/, '');
+    if (name === 'tacso' || name === 'talkandcomment')
+        return name;
+    const folders = script?.split(/[\\/]/) ?? [], modules = folders.lastIndexOf('node_modules');
+    return modules !== -1 && folders[modules + 1] === '@talkandcomment' && folders[modules + 2] === 'cli' ? 'talkandcomment' : 'tacso';
+}
+const KIT_PHRASES = [
+    'Run talkandcomment login, or set TAC_API_KEY',
+    'Run talkandcomment logout, then login again.',
+    'Saved by talkandcomment login.',
+    'talkandcomment queue join (or https://tac.so/queue)',
+    'talkandcomment rounds inspect lists the ones it has.',
+    'Use talkandcomment wait <round>.',
+    'Update @talkandcomment/cli.',
+];
+export const kitText = (bin, text) => bin === 'talkandcomment' ? text : KIT_PHRASES.reduce((out, phrase) => out.replaceAll(phrase, phrase.replace(/@talkandcomment\/cli|talkandcomment/, bin)), text);
 export function launchFor(node, script) {
     if (/[\\/]_npx[\\/]/.test(script)) {
-        throw new AgentKitError('usage', 'This copy runs from the npx cache, which npm deletes. Run npm install -g @talkandcomment/cli, then talkandcomment setup.');
+        throw new AgentKitError('usage', 'This copy runs from the npx cache, which npm deletes. Run npm install -g tacso, then tacso setup.');
     }
     return { command: node, args: [script, 'mcp'] };
 }
@@ -15,7 +32,7 @@ function codeSpan(text) {
     const pad = text.startsWith('`') || text.endsWith('`') || (text.startsWith(' ') && text.endsWith(' ') && text.trim().length > 0) ? ' ' : '';
     return `${fence}${pad}${text}${pad}${fence}`;
 }
-const jsonConfig = (launch) => JSON.stringify({ mcpServers: { talkandcomment: launch } }, null, 2);
+const jsonConfig = (launch, bin) => JSON.stringify({ mcpServers: { [bin]: launch } }, null, 2);
 export function setupNote(client) {
     switch (client) {
         case 'cursor':
@@ -30,23 +47,23 @@ export function setupNote(client) {
             return undefined;
     }
 }
-export function setupText(client, launch, raw = false) {
+export function setupText(client, launch, raw = false, bin = 'tacso') {
     const line = [launch.command, ...launch.args].map(shellQuote).join(' ');
     const prefix = (note, cmd) => (raw ? cmd : `${note}\n${cmd}`);
     switch (client) {
         case 'claude':
-            return prefix('# Claude Code: run this once.', `claude mcp add --scope user talkandcomment -- ${line}`);
+            return prefix('# Claude Code: run this once.', `claude mcp add --scope user ${bin} -- ${line}`);
         case 'codex':
-            return prefix('# Codex: run this once.', `codex mcp add talkandcomment -- ${line}`);
+            return prefix('# Codex: run this once.', `codex mcp add ${bin} -- ${line}`);
         case 'antigravity':
-            return prefix('# Antigravity: run this once.', `agy mcp add talkandcomment ${line}`);
+            return prefix('# Antigravity: run this once.', `agy mcp add ${bin} ${line}`);
         case 'cursor':
         case 'omp':
         case 'windsurf':
         case 'json':
-            return jsonConfig(launch);
+            return jsonConfig(launch, bin);
         case 'vscode':
-            return JSON.stringify({ servers: { talkandcomment: launch } }, null, 2);
+            return JSON.stringify({ servers: { [bin]: launch } }, null, 2);
     }
 }
 export function asHookClient(client) {
@@ -89,7 +106,7 @@ export function setupHooksNote(client) {
             return '# Antigravity: save to .agents/rules/tac-visual-gate.md (or ~/.gemini/rules/tac-visual-gate.md).';
     }
 }
-export function setupHooksConfig(client, launch, { mode, collection }) {
+export function setupHooksConfig(client, launch, { mode, collection, bin = 'tacso' }) {
     const checkedMode = parseHookMode(mode);
     const checkedCollection = collection === undefined ? undefined : assertCollection(collection);
     if (checkedMode === 'auto-watch' && checkedCollection === undefined) {
@@ -134,7 +151,7 @@ export function setupHooksConfig(client, launch, { mode, collection }) {
             return `notify = ${JSON.stringify(notifyArgs)}`;
         }
         case 'omp': {
-            const script = launch.args[0] ?? 'talkandcomment';
+            const script = launch.args[0] ?? bin;
             const nodeLiteral = JSON.stringify(launch.command);
             const scriptLiteral = JSON.stringify(script);
             const stopExtra = JSON.stringify(stopArgs('omp', checkedMode, checkedCollection));
@@ -172,7 +189,7 @@ export function setupHooksConfig(client, launch, { mode, collection }) {
                 `  ${codeSpan(inboxLine)}`,
                 `- Before closing a turn that modified UI files (web or Apple Views/Screens/Components), run:`,
                 `  ${codeSpan(diffStop)}`,
-                `- When prompted, offer the user a tac.so walkthrough (\`tac_publish_walkthrough\`) or screenshot (\`tacso screenshot <file>\`). Never upload screenshots automatically without user approval.`,
+                `- When prompted, offer the user a tac.so walkthrough (\`tac_publish_walkthrough\`) or screenshot (\`${bin} screenshot <file>\`). Never upload screenshots automatically without user approval.`,
                 `- Hooks are automatically skipped when \`CI\` or \`TAC_NO_HOOKS=1\` is set.`,
             ];
             return lines.join('\n');

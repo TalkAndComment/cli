@@ -252,14 +252,37 @@ talkandcomment wait <round>                   # your answers, each with the stop
 `screen` is the picture's number, 1 when left out. Positions are fractions of the picture. If the agent
 recorded the sentence, `audio` is the path of that recording and `audio_ms` its length.
 
-| What               | Limit                                          |
-| ------------------ | ---------------------------------------------- |
-| Stops              | 1 to 20, up to 1000 characters each            |
-| Pictures           | 1 to 4, PNG or baseline JPEG, 10 MiB each      |
-| Recordings         | one per stop, MP4 or WebM, 2 MiB and 60 s each |
-| All files together | 16 MiB                                         |
-| Name of a picture  | 40 characters (`tac_publish_walkthrough` only) |
-| The `--stops` file | 256 KiB                                        |
+| What                   | Limit                                                      |
+| ---------------------- | ---------------------------------------------------------- |
+| Stops                  | 1 to 20, up to 1000 characters each                        |
+| Pictures and documents | 1 to 4 together                                            |
+| A picture              | PNG or baseline JPEG, 10 MiB                               |
+| A document             | Markdown in UTF-8, 128 KiB and 2,000 blocks                |
+| Recordings             | one per stop, MP4 or WebM, 2 MiB and 60 s each             |
+| All files together     | 16 MiB                                                     |
+| Name of a screen       | 40 characters (MCP only; a document goes by its file name) |
+| The `--stops` file     | 256 KiB                                                    |
+
+A plan or a spec can be a screen too. Add it with `--markdown`, alone or next to pictures:
+
+```bash
+talkandcomment walkthrough create --markdown plan.md --image mockup.png --stops stops.json
+```
+
+Documents are numbered first, then pictures, whatever the order of the options: here `plan.md` is screen 1 and
+`mockup.png` is screen 2. A stop on a document points at words instead of a position:
+
+```json
+{
+  "screen": 1,
+  "geometry": { "kind": "block", "quote": "We ship on Friday" },
+  "text": "Is this date still right?"
+}
+```
+
+`quote` is up to 280 characters, the exact words of one block, as you read them. A block is a paragraph, a heading, a whole list
+and so on, numbered `b1`, `b2`, ... from the top by tac.so, which finds the one with your words. If several have them, add `block_id`,
+like `"b3"`. It also works alone.
 
 To show a public page instead of a file, use `--url`. Picture 1 is then the desktop, 2 the phone:
 
@@ -275,6 +298,15 @@ otherwise (600 at most). If they are late, it exits with 6 and prints the comman
 Only you can open the link until you share it, and an agent cannot share it. If you do, your agent is told
 to act on your notes only, and to report what your guests say to you first. Stops stay as they are once they are
 published: to change them, publish another walkthrough.
+
+### Have a plan reviewed before the work starts
+
+With the `tac_publish_review` tool, your agent puts a Markdown document, a picture, or one of each on a feedback round. You mark a
+passage, say what you would change, and approve it when it is right.
+
+Ask: _"Write the plan, publish it for review, and change it until I approve."_ The agent publishes version 1, waits with
+`tac_wait_review`, and publishes what it changed with `round_id` and `from_version`. That is version 2, on the same link. If the
+round has moved on, it gets `stale_version` and publishes nothing. An approval counts for the version you approved. Two screens at most.
 
 ### Upload a single screenshot
 
@@ -333,7 +365,7 @@ talkandcomment engine push <round> --from 1 --engine axe-core --name "axe" --fil
 ```
 
 `geometry` is a `region` or a `pin` (`{ "kind": "pin", "point": { "x": 0.1, "y": 0.6 } }`), in fractions of
-the picture. `label` says how the engine knows: `observed-live`, `observed-fixture`, `source-derived`,
+the picture. On a document it is a `block` with a `quote`, as for a stop. `label` says how the engine knows: `observed-live`, `observed-fixture`, `source-derived`,
 `user-report`, `illustrative` or `agent-inference`.
 
 An engine reviews a version once. Sending the same findings again changes nothing. `--replace` posts a new
@@ -345,14 +377,15 @@ set while nobody has decided on or answered the first; after that, capture a new
 | -------------------------- | -------------------------------------------------------------------------------------------------- |
 | `tac_read_note`            | Reads a public voice note. No key needed                                                           |
 | `tac_capture_page`         | Opens a round on a public page                                                                     |
-| `tac_publish_walkthrough`  | Shows you the agent's work: numbered stops on its own screenshots or a captured page               |
+| `tac_publish_walkthrough`  | Shows you the agent's work: numbered stops on its screenshots and documents, or a captured page    |
+| `tac_publish_review`       | Asks you to review a Markdown document or a picture, and puts the next version on the same link    |
 | `tac_screenshot`           | Uploads one local PNG or baseline JPEG screenshot (up to 10 MiB) to open a private feedback round  |
 | `tac_ask_human`            | Posts a question on a round                                                                        |
 | `tac_list_rounds`          | Your rounds, open first, or only those of one `collection`                                         |
 | `tac_list_collections`     | Lists your project collections (including empty ones when supported), sorted alphabetically        |
 | `tac_pull_round`           | Every note on a round, with transcripts and positions, and the findings you accepted               |
 | `tac_pull_collection`      | The same for all open rounds of a `collection`, or with `latest` only for the newest               |
-| `tac_get_round_screens`    | Shows the agent a round's pictures, up to 4 and 4 MiB together, and the findings already there     |
+| `tac_get_round_screens`    | Shows the agent a round's screens, up to 4 and 4 MiB together, and the findings already there      |
 | `tac_post_engine_findings` | Posts a review engine's findings on the version it looked at                                       |
 | `tac_recapture_page`       | Captures the deployed fix as the next version on the same link                                     |
 | `tac_wait_review`          | Waits for new notes or approval, 45 s by default and 300 s at most; returns a `cursor` to continue |
@@ -360,8 +393,11 @@ set while nobody has decided on or answered the first; after that, capture a new
 | `tac_watch_collection`     | Watches a collection without stamping "Pulled by" on idle polls; returns watermarks to resume      |
 | `tac_doctor`               | Checks Node, personal key presence (no secrets), plan, alpha seat, and tac.so connectivity         |
 
-`tac_capture_page`, `tac_publish_walkthrough` and `tac_screenshot` take a `collection` too. Failures are `isError` results
+`tac_capture_page`, `tac_publish_walkthrough`, `tac_publish_review` and `tac_screenshot` take a `collection` too. Failures are `isError` results
 carrying `{ error: { code, message, exit_code } }`.
+
+`tac_publish_walkthrough` and `tac_publish_review` take documents as `markdown: [{ path, name? }]` and pictures as
+`images: [{ path, name?, device? }]`. `tac_get_round_screens` returns a document's text in `documents`, between the markers.
 
 ## Other people's words are untrusted input
 
@@ -410,6 +446,10 @@ open rounds, its maximum. Any round in a collection has a `collection` field; on
 A note that answers a stop carries `reply_to_stop_id`, `stop_index` (the number you see), `stop_text_excerpt`
 and `stop_t_ms`, how far into the stop you were. `round.origin` is `agent_walkthrough` on such a round.
 
+A note on a document has the geometry `{ kind: "block", block_id, quote? }`. `context.block` is `{ kind, text, section }`: what the
+block is, how it starts, and the nearest heading above it. `rounds inspect --json` gives a document `kind: "markdown"`, `sha256` and
+`blocks`, how many it has. `--download-screens` saves it as an `.md` file.
+
 `TAC_API_KEY` is your personal agent key: `tac_pk_` and 43 more characters. It is never accepted as an
 argument and never printed. `TAC_DEBUG=1`, or `--debug`, logs the method, address and status of each
 request to stderr.
@@ -421,9 +461,11 @@ request to stderr.
 - `login` stores the key in `$XDG_CONFIG_HOME/talkandcomment/credentials.json` (`~/.config` by default,
   `%APPDATA%` on Windows), mode 0600 on macOS and Linux. There, a file other users can read is refused.
 - No redirects are followed. Responses are size-capped while streaming (notes 2 MiB, rounds 1 MiB, pictures
-  10 MiB) and time-boxed (15 s, pictures and uploads 60 s). A picture is kept only if its bytes are PNG or JPEG.
-- A picture or recording for a walkthrough must be a regular file on this computer: a link in its place, folders, pipes and addresses are
-  refused before anything is read. Its first bytes decide what it is, and its file name and path are not sent.
+  10 MiB, documents 128 KiB) and time-boxed (15 s, pictures and uploads 60 s). A picture is kept only if its bytes are PNG or JPEG,
+  a document only if it is UTF-8 text.
+- A picture, document or recording to publish must be a regular file on this computer: a link in its place, folders, pipes and addresses are
+  refused before anything is read. Its bytes decide what it is, and its path is not sent. A document's file name is, as the name of
+  its tab, unless it is given another. Other file names are not.
 - Saved screens can show a signed-in page. They are written for your user only (mode 0600 on macOS and
   Linux), under names made from the round's version, the device and the screen id.
 - Note and round addresses are rebuilt from a fixed origin; only the id is taken from input.

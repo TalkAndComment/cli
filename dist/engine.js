@@ -1,4 +1,4 @@
-import { parseGeometry } from './artifact.js';
+import { BLOCK_ID, parseBlock, parseGeometry, QUOTE_CHARS } from './artifact.js';
 import { AgentKitError } from './errors.js';
 import { isRecord } from './http.js';
 import { ROUND_ID } from './url-policy.js';
@@ -21,14 +21,25 @@ function choice(value, what, allowed) {
         throw usage(`${what} is one of ${allowed.join(', ')}.`);
     return found;
 }
+export function blockSpot({ block_id, quote }, what) {
+    if (block_id === undefined && quote === undefined)
+        throw usage(`${what} names a block of a document by quote, its exact words, or by block_id.`);
+    if (block_id !== undefined && (typeof block_id !== 'string' || !BLOCK_ID.test(block_id)))
+        throw usage(`${what}.block_id is b and the number of a block, like b3.`);
+    if (quote !== undefined && (typeof quote !== 'string' || !quote.trim() || quote.length > QUOTE_CHARS))
+        throw usage(`${what}.quote needs 1-${QUOTE_CHARS} characters, the exact words of one block.`);
+    return { kind: 'block', ...(block_id === undefined ? {} : { block_id }), ...(quote === undefined ? {} : { quote }) };
+}
 function shape(value, what) {
+    if (isRecord(value) && value.kind === 'block')
+        return blockSpot(value, what);
     let parsed = null;
     try {
         parsed = parseGeometry(value);
     }
     catch { }
     if (!parsed || !isRecord(value))
-        throw usage(`${what} is a pin, drawing or region inside the picture, in fractions of it from 0 to 1.`);
+        throw usage(`${what} is a pin, drawing or region inside the picture, in fractions of it from 0 to 1, or a block of a document.`);
     if (parsed.kind !== 'drawing')
         return parsed;
     const points = value.points;
@@ -83,6 +94,10 @@ export function readEnginePass(input, { from, engine, name }) {
 }
 const words = (description, maxLength = ENGINE_LIMITS.line) => ({ type: 'string', description, minLength: 1, maxLength });
 const fraction = { type: 'number', minimum: 0, maximum: 1 };
+export const BLOCK_INPUT = {
+    block_id: { type: 'string', pattern: BLOCK_ID.source, description: 'For kind "block": the number of the block, like b3. Optional next to quote. Needed only when the same words are in several blocks.' },
+    quote: { type: 'string', minLength: 1, maxLength: QUOTE_CHARS, description: 'For kind "block": the exact words you mean, all from one block, as a reader sees them, without marks like ** around them. The server finds the block.' },
+};
 const point = { type: 'object', properties: { x: fraction, y: fraction }, required: ['x', 'y'], additionalProperties: false };
 export const REGION_INPUT = { type: 'object', properties: { kind: { type: 'string', enum: ['region'] }, x: fraction, y: fraction, width: fraction, height: fraction }, required: ['kind', 'x', 'y', 'width', 'height'], additionalProperties: false };
 export const PIN_INPUT = { type: 'object', properties: { kind: { type: 'string', enum: ['pin'] }, point }, required: ['kind', 'point'], additionalProperties: false };
@@ -96,17 +111,18 @@ export const FINDINGS_INPUT = {
             screen_id: words('Id of the screen it is about, from tac_get_round_screens.', 64),
             geometry: {
                 type: 'object',
-                description: 'Where on the screen, as fractions of its width and height from the top left. Use kind "region" (x, y, width, height), "pin" (point { x, y }), or "drawing" (points [{ x, y }, ...]).',
+                description: 'Where on the screen. On a picture, as fractions of its width and height from the top left: kind "region" (x, y, width, height), "pin" (point { x, y }), or "drawing" (points [{ x, y }, ...]). On a document: kind "block" with quote, block_id, or both.',
                 required: ['kind'],
                 additionalProperties: false,
                 properties: {
-                    kind: { type: 'string', enum: ['region', 'pin', 'drawing'] },
+                    kind: { type: 'string', enum: ['region', 'pin', 'drawing', 'block'] },
                     x: fraction,
                     y: fraction,
                     width: fraction,
                     height: fraction,
                     point,
                     points: { type: 'array', items: point, minItems: 2, maxItems: ENGINE_LIMITS.points },
+                    ...BLOCK_INPUT,
                 },
             },
             priority: { type: 'string', enum: PRIORITIES },
@@ -154,7 +170,7 @@ export function parseFinding(value) {
     return {
         id: match(value.id, 'finding id', ROUND_ID), ref: match(value.ref, 'finding name', REF), version: whole(value.version, 'finding version'),
         engine_id: match(value.engine_id, 'engine id', ENGINE_ID), engine_name: str(value.engine_name, 'engine name', ENGINE_LIMITS.name), rank: whole(value.rank, 'finding rank'),
-        screen_id: match(value.screen_id, 'finding screen', ROUND_ID), geometry, priority: known(value.priority, 'finding priority', PRIORITIES), label: known(value.label, 'finding label', EVIDENCE_LABELS),
+        screen_id: match(value.screen_id, 'finding screen', ROUND_ID), geometry, ...parseBlock(value.block), priority: known(value.priority, 'finding priority', PRIORITIES), label: known(value.label, 'finding label', EVIDENCE_LABELS),
         title: str(value.title, 'finding title', line), task: str(value.task, 'finding task', line), observation: str(value.observation, 'finding text', prose), impact: str(value.impact, 'finding text', prose),
         suggestion: str(value.suggestion, 'finding text', prose), refuted_by: str(value.refuted_by, 'finding text', prose), evidence: value.evidence.map(each => str(each, 'finding evidence', ENGINE_LIMITS.evidenceLine)),
         source: str(value.source, 'finding source', line), disposition: known(value.disposition, 'finding state', DISPOSITIONS), created_at: time(value.created_at),

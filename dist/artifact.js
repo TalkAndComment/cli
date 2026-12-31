@@ -36,6 +36,18 @@ export function roundReference(input) {
     }
     return assertRoundId(input);
 }
+export const BLOCK_ID = /^b[1-9]\d{0,4}$/;
+export const QUOTE_CHARS = 280;
+export const BLOCK_KINDS = ['heading', 'paragraph', 'list', 'code', 'quote', 'table', 'rule'];
+const quoted = (value, max) => typeof value === 'string' && value.length <= 4 * max;
+export function parseBlock(value) {
+    if (value === null || value === undefined)
+        return {};
+    const kind = isRecord(value) ? BLOCK_KINDS.find(each => each === value.kind) : undefined;
+    if (!isRecord(value) || !kind || !quoted(value.text, 200) || (value.section !== null && !quoted(value.section, 120)))
+        throw invalid();
+    return { block: { kind, text: value.text, section: value.section } };
+}
 const isUnit = (n) => typeof n === 'number' && n >= 0 && n <= 1;
 function unitPoint(value) {
     if (!isRecord(value) || !isUnit(value.x) || !isUnit(value.y))
@@ -49,6 +61,12 @@ export function parseGeometry(value) {
         throw invalid();
     if (value.kind === 'pin')
         return { kind: 'pin', point: unitPoint(value.point) };
+    if (value.kind === 'block') {
+        const { block_id, quote = null } = value;
+        if (typeof block_id !== 'string' || !BLOCK_ID.test(block_id) || (quote !== null && !quoted(quote, QUOTE_CHARS)))
+            throw invalid();
+        return { kind: 'block', block_id, ...(quote === null ? {} : { quote }) };
+    }
     if (value.kind === 'region') {
         const { x, y, width, height } = value;
         if (!isUnit(x) || !isUnit(y) || !isUnit(width) || !isUnit(height) || x === 1 || y === 1 || !width || !height || x + width > 1 + 1e-9 || y + height > 1 + 1e-9)
@@ -115,6 +133,6 @@ export function parseContext(input, roundId, screenId, ms) {
     else if (input.pointer_events !== null || cues.length)
         throw invalid();
     return { trust: 'untrusted', round_id: roundId, revision_id: input.revision_id, screen_id: screenId,
-        source: input.source, viewport: view, pointer_events: pointer, transcript_segments: cues,
+        source: input.source, viewport: view, pointer_events: pointer, transcript_segments: cues, ...parseBlock(input.block),
         ...(typeof input.finding_id === 'string' && ROUND_ID.test(input.finding_id) ? { finding_id: input.finding_id } : {}) };
 }
