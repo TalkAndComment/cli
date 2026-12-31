@@ -1,15 +1,17 @@
 # @talkandcomment/cli
 
 Read a [Talk & Comment](https://talkandcomment.com) voice note from your terminal, or let your coding
-agent read it. With a seat in the tac.so alpha, your agent can also pull client feedback on a web page,
+agent read it. With Talk & Comment Pro, your agent can also pull client feedback on a web page from tac.so,
 reply to it, and put the fixed page on the same link.
 
 **What you can use**
 
 - **Anyone, no account:** `talkandcomment read <link>` prints the title and length of a public voice
   note, and its transcript if it has one. Agents get the same through the `tac_read_note` tool.
-- **Talk & Comment Pro with a seat in the private alpha:** review rounds, which is every command that asks
-  for a key. Pro alone is not enough. Seats go out from a line, and [your agent can stand in it](#get-in-line-for-a-seat).
+- **Talk & Comment Pro:** review rounds, which is every command that asks for a key.
+  [Founding Builder Pro](https://talkandcomment.com/billing/tac?plan=pro&interval=yearly) unlocks tac.so right away.
+- **Free or Plus:** review rounds in your browser, once you have a seat. Seats go out from a line at
+  [tac.so/queue](https://tac.so/queue), and [your agent can stand in it](#get-in-line-for-a-seat).
 
 ## Install
 
@@ -55,6 +57,8 @@ note was recorded with them.
 npx -y @talkandcomment/cli@latest queue join
 ```
 
+This is for Free and Plus accounts. [Pro](https://talkandcomment.com/billing/tac?plan=pro&interval=yearly) needs no place in line.
+
 It asks for your email address, takes a place in line for the tac.so alpha and prints your ticket. You need no key and
 no account. On the way it answers one question about a sample round, and that proof skips up to half the line.
 
@@ -65,8 +69,8 @@ talkandcomment queue join --email <address> --agent cursor --handle @sam --site 
 - An agent that runs it has no one to ask at the terminal, so it needs `--email`. It should ask you which address to use.
 - `--agent` is `claude-code`, `cursor`, `codex`, `antigravity`, `omp` or `other`. Inside Claude Code, Cursor, Codex,
   Antigravity and OMP it is found by itself.
-- `--handle` is public. Your address goes to tac.so and nowhere else, and only the host of `--site` is sent. Neither is on
-  the ticket.
+- `--handle` is public. Your address goes to tac.so, which passes it to talkandcomment.com to open your seat when it is your
+  turn. Of `--site` only the host is sent. Neither is on the ticket.
 - `--ref` takes the code of the ticket you came with. You both move up about 5 places. That works once for each
   network, and not on theirs.
 - The same address always gets the same ticket, so run it again to see where you are. There is also a form at

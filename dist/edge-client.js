@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseContext, parseGeometry, parseViewport } from './artifact.js';
 import { parseFinding, parsePass } from './engine.js';
-import { AgentKitError, asAgentKitError } from './errors.js';
+import { AgentKitError, asAgentKitError, PRO_URL, SEAT_HELP } from './errors.js';
 import { boundedBytes, boundedRequest, isRecord, parseJsonBody } from './http.js';
 import { assertLabel } from './label.js';
 import { assertCollection, assertRoundId, checkCaptureTarget, COLLECTION_RULE, isCollection, resolveBaseUrl, resolveEdgeUrl, ROUND_ID } from './url-policy.js';
@@ -31,6 +31,7 @@ const SCREEN_TIMEOUT_MS = 60_000;
 const TOKEN_SKEW_MS = 30_000;
 const CAPTURE_POLL_MS = 3_000;
 const PULL_MAX_PAGES = 20;
+const NO_SEAT = `This account has no tac.so seat (ineligible). ${SEAT_HELP} Already on Pro? Write to support@talkandcomment.com.`;
 export const LIMITS = { prompt: 4000, summary: 20_000, title: 200, choices: 10, choice: 200 };
 const bad = (what) => new AgentKitError('bad_response', `tac.so answered with an unexpected ${what}.`);
 function boundedText(value, max, what, required = true) {
@@ -382,10 +383,10 @@ export class EdgeClient {
             catch {
             }
             if (code === 'ineligible') {
-                throw new AgentKitError('forbidden', 'This account has no seat in the tac.so private alpha (ineligible). Join the line: talkandcomment queue join (or https://tac.so/queue).', 403);
+                throw new AgentKitError('forbidden', NO_SEAT, 403);
             }
             if (code === 'pro_required' || code === 'agent_kit_required') {
-                throw new AgentKitError('forbidden', `Agent Kit needs Pro (${code}). Upgrade at https://talkandcomment.com/pricing.`, 403);
+                throw new AgentKitError('forbidden', `Agent Kit needs Pro (${code}): ${PRO_URL}`, 403);
             }
             throw new AgentKitError('forbidden', `This account cannot use the Agent Kit${code ? ` (${code})` : ''}.`, 403);
         }
@@ -448,10 +449,10 @@ export class EdgeClient {
         if (s === 402 || code === 'quota_exceeded')
             return new AgentKitError('quota', `Round quota reached for this plan${suffix}. Upgrade at https://talkandcomment.com/pricing.`, s);
         if (s === 403 && code === 'ineligible') {
-            return new AgentKitError('forbidden', 'This account has no seat in the tac.so private alpha (ineligible). Join the line: talkandcomment queue join (or https://tac.so/queue).', s);
+            return new AgentKitError('forbidden', NO_SEAT, s);
         }
         if (s === 403 && (code === 'agent_kit_required' || code === 'pro_required')) {
-            return new AgentKitError('forbidden', `Agent Kit needs Pro${suffix}. Upgrade at https://talkandcomment.com/pricing.`, s);
+            return new AgentKitError('forbidden', `Agent Kit needs Pro${suffix}: ${PRO_URL}`, s);
         }
         if (s === 403)
             return new AgentKitError('forbidden', `tac.so refused this action${suffix}.`, s);

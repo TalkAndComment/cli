@@ -6,7 +6,7 @@ import { resolveKey } from './credentials.js';
 import { doctor, planName, roundsText } from './doctor.js';
 import { EdgeClient, LIMITS, PERSONAL_KEY } from './edge-client.js';
 import { ENGINE_LIMITS, ENGINE_SCHEMA, readEnginePass } from './engine.js';
-import { AgentKitError, asAgentKitError, EXIT } from './errors.js';
+import { AgentKitError, asAgentKitError, EXIT, PRO_SEAT_HELP, PRO_URL, SEAT_HELP } from './errors.js';
 import { detectHookClient, evaluateStopPrompt, HOOK_CLIENTS, HOOK_LIMITS, HOOK_MODES, hooksDisabled, hookWatchStatePath, markUiFiles, parseCodexNotifyPayload, parseHookMode } from './hooks.js';
 import { agentLabel } from './label.js';
 import { serveMcp } from './mcp/server.js';
@@ -1078,13 +1078,13 @@ export async function runCli(argv, io) {
                     : `Next: talkandcomment setup <client> (${MCP_CLIENTS.join(', ')})`;
                 const warnings = [];
                 if (!who.agent_kit && !who.alpha) {
-                    warnings.push('Warning: Agent Kit needs Pro (https://talkandcomment.com/pricing) and a tac.so alpha seat (run: talkandcomment queue join or visit https://tac.so/queue).');
+                    warnings.push(`Warning: Agent Kit needs Pro. ${SEAT_HELP}`);
                 }
                 else if (!who.agent_kit) {
-                    warnings.push('Warning: Agent Kit needs Pro (https://talkandcomment.com/pricing).');
+                    warnings.push(`Warning: Agent Kit needs Pro: ${PRO_URL}`);
                 }
                 else if (!who.alpha) {
-                    warnings.push('Warning: This account has no seat in the tac.so private alpha. Join the line: talkandcomment queue join (or https://tac.so/queue).');
+                    warnings.push(`Warning: ${PRO_SEAT_HELP}`);
                 }
                 const warnText = warnings.length ? `\n${warnings.join('\n')}` : '';
                 print({ ...who, file: io.credentials.file }, `Key saved in ${io.credentials.file}\n${identityText(who)}${shadowed}${warnText}\n${setupHint}`);

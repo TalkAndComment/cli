@@ -1,5 +1,5 @@
 import { EDGE_PATHS, EdgeClient, PERSONAL_KEY } from './edge-client.js';
-import { AgentKitError, asAgentKitError, EXIT } from './errors.js';
+import { AgentKitError, asAgentKitError, EXIT, PRO_SEAT_HELP, PRO_URL, SEAT_HELP } from './errors.js';
 import { boundedRequest } from './http.js';
 const TIERS = { free: 'Free', teacher_plus: 'Plus', teacher_pro: 'Pro' };
 export const planName = (tier) => (tier !== null && Object.hasOwn(TIERS, tier) ? TIERS[tier] : tier) ?? 'unknown plan';
@@ -39,13 +39,13 @@ export async function doctor(options, key, nodeVersion) {
             const who = await client.identity();
             const plan = `${planName(who.tier)}, ${roundsText(who.rounds_active)}`;
             if (!who.agent_kit && !who.alpha) {
-                checks.push(fail('account', new AgentKitError('forbidden', `${plan}. Agent Kit needs Pro (https://talkandcomment.com/pricing) and a tac.so alpha seat (run: talkandcomment queue join or https://tac.so/queue).`)));
+                checks.push(fail('account', new AgentKitError('forbidden', `${plan}. Agent Kit needs Pro. ${SEAT_HELP}`)));
             }
             else if (!who.agent_kit) {
-                checks.push(fail('account', new AgentKitError('forbidden', `${plan}. Agent Kit needs Pro: https://talkandcomment.com/pricing`)));
+                checks.push(fail('account', new AgentKitError('forbidden', `${plan}. Agent Kit needs Pro: ${PRO_URL}`)));
             }
             else if (!who.alpha) {
-                checks.push(fail('account', new AgentKitError('forbidden', `${plan}. This account has no seat in the tac.so private alpha. Join the line: talkandcomment queue join (or https://tac.so/queue).`)));
+                checks.push(fail('account', new AgentKitError('forbidden', `${plan}. ${PRO_SEAT_HELP}`)));
             }
             else {
                 checks.push(pass('account', plan));

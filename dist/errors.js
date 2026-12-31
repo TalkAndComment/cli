@@ -9,6 +9,10 @@ export const EXIT = {
     agent_offline: 7,
     round_closed: 8,
 };
+export const PRO_URL = 'https://talkandcomment.com/billing/tac?plan=pro&interval=yearly';
+const LINE = 'talkandcomment queue join (or https://tac.so/queue)';
+export const SEAT_HELP = `Founding Builder Pro (${PRO_URL}) unlocks tac.so right away. Free and Plus accounts can join the line: ${LINE}.`;
+export const PRO_SEAT_HELP = `Pro unlocks tac.so right away, but this account's seat is not open yet. Write to support@talkandcomment.com to have it opened, or join the line: ${LINE}.`;
 const EXIT_BY_CODE = {
     usage: EXIT.usage,
     missing_api_key: EXIT.auth,
