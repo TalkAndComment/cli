@@ -1,7 +1,9 @@
 import { AgentKitError } from './errors.js';
 import { isRecord } from './http.js';
+import { sanitizeOneLine } from './media.js';
 import { parsePointerTelemetry } from './telemetry/schema.js';
 import { assertRoundId, ROUND_ID } from './url-policy.js';
+export { sanitizeOneLine };
 const invalid = () => new AgentKitError('bad_response', 'Invalid screenshot feedback context.');
 const ROUND_LINK = /^\/r\/([A-Za-z0-9_-]{8,64})\/?$/;
 const GUEST_LINK = /^\/g\/([A-Za-z0-9_-]{8,64})(?:\/|$)/;

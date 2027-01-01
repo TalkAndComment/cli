@@ -138,18 +138,18 @@ export const FINDINGS_INPUT = {
         },
     },
 };
-const bad = (what) => new AgentKitError('bad_response', `tac.so answered with an unexpected ${what}.`);
-function str(value, what, max) {
+export const bad = (what) => new AgentKitError('bad_response', `tac.so answered with an unexpected ${what}.`);
+export function str(value, what, max) {
     if (typeof value !== 'string' || value.length > 6 * max)
         throw bad(what);
     return value;
 }
-function match(value, what, pattern) {
+export function match(value, what, pattern) {
     if (typeof value !== 'string' || !pattern.test(value))
         throw bad(what);
     return value;
 }
-function whole(value, what) {
+export function whole(value, what) {
     if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1)
         throw bad(what);
     return value;
@@ -160,20 +160,27 @@ function known(value, what, allowed) {
         throw bad(what);
     return found;
 }
-const time = (value) => (typeof value === 'string' && /^[\dTZ:.+-]{1,40}$/.test(value) ? value : null);
-export function parseFinding(value) {
+export const time = (value) => (typeof value === 'string' && /^[\dTZ:.+-]{1,40}$/.test(value) ? value : null);
+export function parseFindingText(value) {
     if (!isRecord(value) || !Array.isArray(value.evidence) || value.evidence.length > ENGINE_LIMITS.evidence)
         throw bad('finding');
     const geometry = parseGeometry(value.geometry), { line, prose } = ENGINE_LIMITS;
     if (!geometry)
         throw bad('finding place');
     return {
-        id: match(value.id, 'finding id', ROUND_ID), ref: match(value.ref, 'finding name', REF), version: whole(value.version, 'finding version'),
-        engine_id: match(value.engine_id, 'engine id', ENGINE_ID), engine_name: str(value.engine_name, 'engine name', ENGINE_LIMITS.name), rank: whole(value.rank, 'finding rank'),
+        ref: match(value.ref, 'finding name', REF), rank: whole(value.rank, 'finding rank'),
         screen_id: match(value.screen_id, 'finding screen', ROUND_ID), geometry, ...parseBlock(value.block), priority: known(value.priority, 'finding priority', PRIORITIES), label: known(value.label, 'finding label', EVIDENCE_LABELS),
         title: str(value.title, 'finding title', line), task: str(value.task, 'finding task', line), observation: str(value.observation, 'finding text', prose), impact: str(value.impact, 'finding text', prose),
         suggestion: str(value.suggestion, 'finding text', prose), refuted_by: str(value.refuted_by, 'finding text', prose), evidence: value.evidence.map(each => str(each, 'finding evidence', ENGINE_LIMITS.evidenceLine)),
-        source: str(value.source, 'finding source', line), disposition: known(value.disposition, 'finding state', DISPOSITIONS), created_at: time(value.created_at),
+        source: str(value.source, 'finding source', line),
+    };
+}
+export function parseFinding(value) {
+    if (!isRecord(value))
+        throw bad('finding');
+    return {
+        id: match(value.id, 'finding id', ROUND_ID), version: whole(value.version, 'finding version'), engine_id: match(value.engine_id, 'engine id', ENGINE_ID), engine_name: str(value.engine_name, 'engine name', ENGINE_LIMITS.name),
+        ...parseFindingText(value), disposition: known(value.disposition, 'finding state', DISPOSITIONS), created_at: time(value.created_at),
     };
 }
 export function parsePass(value) {

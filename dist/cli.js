@@ -1,15 +1,17 @@
 import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { roundReference } from './artifact.js';
+import { checkPage, isOver } from './audit.js';
 import { COLLECTION_PULL, pullCollection } from './collection.js';
 import { resolveKey } from './credentials.js';
 import { doctor, planName, roundsText } from './doctor.js';
-import { EdgeClient, LIMITS, PERSONAL_KEY } from './edge-client.js';
+import { EdgeClient, LIMITS, OUTPUT_MAX_BYTES, PERSONAL_KEY } from './edge-client.js';
 import { ENGINE_LIMITS, ENGINE_SCHEMA, readEnginePass } from './engine.js';
 import { AgentKitError, asAgentKitError, EXIT, PRO_SEAT_HELP, PRO_URL, SEAT_HELP } from './errors.js';
 import { detectHookClient, evaluateStopPrompt, HOOK_CLIENTS, HOOK_LIMITS, HOOK_MODES, hooksDisabled, hookWatchStatePath, markUiFiles, parseCodexNotifyPayload, parseHookMode } from './hooks.js';
 import { agentLabel } from './label.js';
 import { serveMcp } from './mcp/server.js';
+import { paddedTimecode, providerLabel, wellFormed } from './media.js';
 import { joinQueue, QUEUE_AGENTS, queueAgent, runningAgent, ticketText } from './queue.js';
 import { readNote } from './read.js';
 import { redact } from './redact.js';
@@ -24,7 +26,7 @@ import { LISTED_ROUNDS, readWatchState, WATCH, watchCollection, writeWatchState 
 export const WAIT_DEFAULTS = { timeoutMs: 10 * 60_000, maxTimeoutMs: 60 * 60_000, intervalMs: 5_000, minIntervalMs: 1_000, maxIntervalMs: 60_000 };
 const CAPTURE_WAIT = { timeoutMs: 180_000, maxTimeoutMs: 600_000 };
 const GLOBAL_FLAGS = ['json', 'allow-local', 'help', 'version', 'debug'];
-const BOOLEAN_FLAGS = { json: true, 'allow-local': true, help: true, version: true, debug: true, replace: true, latest: true, once: true, raw: true, hooks: true, 'diff-git': true };
+const BOOLEAN_FLAGS = { json: true, 'allow-local': true, help: true, version: true, debug: true, replace: true, latest: true, once: true, raw: true, hooks: true, 'diff-git': true, again: true };
 const VALUE_FLAGS = {
     format: true, title: true, prompt: true, choice: true, timeout: true, interval: true, after: true, summary: true, status: true, from: true,
     'download-screens': true, engine: true, name: true, file: true, image: true, markdown: true, url: true, round: true, stops: true, email: true, agent: true, site: true, ref: true, handle: true,
@@ -32,6 +34,7 @@ const VALUE_FLAGS = {
 };
 const COMMAND_FLAGS = {
     read: ['format'],
+    check: ['again'],
     capture: ['title', 'collection'],
     screenshot: ['title', 'url', 'collection', 'note', 'voice'],
     recapture: ['from'],
@@ -66,10 +69,12 @@ Usage: ${bin} <command> [options]
 
 No key needed:
   read <url-or-uid>              Read a public voice note (talkandcomment.com/p/<id> or tac.im/p/<id>)
+  check <url>                    Check a live public page: up to 5 measured UX findings on two screenshots
   queue join                     Take a place in line for the tac.so alpha; the proof skips up to half of it
   setup <client> [--hooks]       Print MCP setup for ${MCP_CLIENTS.join(', ')}, or agent hooks with --hooks
   hook mark|stop|inbox           Ambient visual approval gate hooks for coding agents
-  mcp                            Serve everything here as MCP tools over stdio
+  mcp                            Serve everything here as MCP tools over stdio. Also what ${bin} does when
+                                 another program starts it without a command and talks to it on stdin
 
 Your key (Pro, with a seat in the private alpha):
   login                          Save your personal agent key for tac.so / Talk & Comment on this computer
@@ -114,6 +119,22 @@ Exit codes: 0 ok, 1 failure, 2 usage, 3 auth, 4 unsafe URL, 5 upstream, 6 wait o
 
 Fetches /p/<uid>.json (or .md) from talkandcomment.com and prints the title, duration and
 transcript. Only TAC note links are accepted; the request always goes to a TAC origin.`,
+    check: `Usage: ${bin} check <url> [--again] [--json]
+
+Checks how a live public page looks. tac.so opens it, takes a desktop and a phone screenshot of the first
+screen, and measures them: weak contrast, tiny or cut-off text, empty space, crowding and the like. Prints up to
+5 findings, each with its place, the number measured, a suggested change and what would prove it wrong.
+
+Free, without a key. There are a few new checks an hour for each network. Anyone who has the result link can see the
+screenshots for a day, so don't check an address that leads to private data. One whose query or fragment names a
+token, a key, a code or another secret is refused. What comes after a # is left out.
+
+  --again  Take new screenshots, for a page you have changed since. Without it, a check of the same address from
+           the last hour is printed again. tac.so takes new ones 2 minutes after the last at the earliest, and
+           this command says so when the result is an older one
+
+Exit 0 when there is a result, with or without findings, 5 when the page could not be checked, and 6 when it is not
+ready in time: run the same command again then, without --again.`,
     capture: `Usage: ${bin} capture <url> [--title <text>] [--collection <slug>] [--json]
 
 Queues a capture of a public http(s) page on tac.so and opens a review round.
@@ -440,28 +461,79 @@ function whereText(geometry) {
     return `${geometry.kind} ${percent(x)}-${percent(x + w)} across, ${percent(y)}-${percent(y + h)} down`;
 }
 const indented = (text) => text.split('\n').map(line => `  ${line}`);
+function checkText(check, again) {
+    const { url, reused, status, reason, result_url, created_at, expires_at, screens, lines_read, findings } = check;
+    const old = again && reused ? [`These are not new screenshots: the last check of this page${created_at ? `, from ${created_at},` : ''} is under 2 minutes old. Run this again 2 minutes after it to see a later fix.`] : [];
+    const until = `Anyone with this link can see the screenshots${expires_at ? ` until ${expires_at}` : ''}: ${result_url}`;
+    if (status === 'failed')
+        return `The page could not be checked. ${reason}\n${fence(url)}`;
+    if (status !== 'done')
+        return `The check is not ready yet. Run the same command again, without --again.\n${result_url}`;
+    const device = new Map(screens.map(screen => [screen.id, screen.device]));
+    const count = findings.length ? `${findings.length} finding${findings.length === 1 ? '' : 's'}, most important first. They were measured on screenshots of the first screen, without reading the code. Leave one alone if its "Wrong if" is true.`
+        : lines_read ? 'Nothing to report on the first screen, on desktop and phone. What is further down was not checked.' : 'The checks found no text they could read on the first screen, so nothing was measured.';
+    return [...old, count, until, '', fence([`Page: ${url}`, ...findings.flatMap(finding => [
+                `- [${[finding.ref, finding.priority, device.get(finding.screen_id), whereText(finding.geometry)].filter(Boolean).join(' · ')}]`, ...indented(findingWords(finding)),
+            ])].join('\n'))].join('\n');
+}
 function quoteLines(geometry, block) {
     if (geometry?.kind !== 'block')
         return [];
     const marked = geometry.quote?.trim(), words = (marked || block?.text)?.replace(/\s+/g, ' ').trim();
     return words ? [`${marked ? 'Quote' : 'Block starts'}: ${words}`] : [];
 }
-function findingLines(finding, decided) {
-    const facts = [finding.ref, finding.engine_name, finding.priority, finding.label, `v${finding.version}`, whereText(finding.geometry), `screen ${finding.screen_id}`, ...(decided ? [finding.disposition] : [])];
+function findingWords(finding) {
     const parts = [['Observed', finding.observation], ['Why it matters', finding.impact], ['Suggested change', finding.suggestion], ['Task', finding.task],
         ['Wrong if', finding.refuted_by], ['Evidence', finding.evidence.join('; ')], ['Source', finding.source]];
-    return [`- [${facts.join(' · ')}]`, ...indented([finding.title, ...quoteLines(finding.geometry, finding.block), ...parts.filter(([, text]) => text).map(([name, text]) => `${name}: ${text}`)].join('\n'))];
+    return [finding.title, ...quoteLines(finding.geometry, finding.block), ...parts.filter(([, text]) => text).map(([name, text]) => `${name}: ${text}`)].join('\n');
 }
-function noteLines(note, version) {
+function findingLines(finding, decided) {
+    const facts = [finding.ref, finding.engine_name, finding.priority, finding.label, `v${finding.version}`, whereText(finding.geometry), `screen ${finding.screen_id}`, ...(decided ? [finding.disposition] : [])];
+    return [`- [${facts.join(' · ')}]`, ...indented(findingWords(finding))];
+}
+function formatTimePlace(place) {
+    return place.end_ms === undefined ? paddedTimecode(place.t_ms) : `${paddedTimecode(place.t_ms)}–${paddedTimecode(place.end_ms)}`;
+}
+function mediaLine(item) {
+    if (item.source === 'hosted')
+        return `recording ${item.id}  Hosted audio, ${paddedTimecode(item.duration_ms)}`;
+    const label = providerLabel(item.provider);
+    return item.anchor_t_ms !== null
+        ? `recording ${item.id}  ${label}, from ${paddedTimecode(item.anchor_t_ms)} · ${item.url}`
+        : `recording ${item.id}  ${label} · ${item.url}`;
+}
+function mediaQuotedLines(media) {
+    if (!media?.length)
+        return [];
+    const lines = [];
+    for (const item of media) {
+        if (item.source !== 'media_link')
+            continue;
+        if (item.title)
+            lines.push(`Episode title: ${JSON.stringify(item.title)}`);
+        if (item.show_title)
+            lines.push(`Show: ${JSON.stringify(item.show_title)}`);
+        if (item.duration_ms !== null)
+            lines.push(`Duration: ${paddedTimecode(item.duration_ms)}`);
+    }
+    return lines;
+}
+function noteLines(note, version, mediaIds = new Set(), isAudioRound = false) {
     const at = typeof note.stop_t_ms === 'number' ? ` at ${formatDuration(Math.floor(note.stop_t_ms / 1000))}` : '';
     const excerpt = note.stop_text_excerpt?.replace(/\s+/g, ' ').trim();
+    const isAudio = isAudioRound || Boolean(note.time_anchor) || (note.screen_id !== null && mediaIds.has(note.screen_id));
     const facts = [
         `v${version}`,
         note.stop_index === undefined ? null : `on stop ${note.stop_index}${at}`,
+        note.time_anchor ? `at ${formatTimePlace(note.time_anchor)}` : null,
         note.voice_ms === null ? null : `voice ${formatDuration(note.voice_ms / 1000)}`,
         whereText(note.geometry),
-        note.context && note.geometry?.kind !== 'block' ? `on a ${note.context.viewport.w}x${note.context.viewport.h} screenshot` : null,
-        note.screen_id ? `screen ${note.screen_id}` : null,
+        note.context && note.geometry?.kind !== 'block' && !isAudio ? `on a ${note.context.viewport.w}x${note.context.viewport.h} screenshot` : null,
+        note.time_anchor
+            ? `recording ${note.time_anchor.screen_id}`
+            : note.screen_id
+                ? `${mediaIds.has(note.screen_id) || isAudioRound ? 'recording' : 'screen'} ${note.screen_id}`
+                : null,
     ].filter(fact => fact !== null);
     const body = [note.text, note.transcript ? `(voice) ${note.transcript}` : ''].filter(Boolean).join('\n');
     return [`- [${facts.join(' · ')}]`, ...indented([...(excerpt ? [`Stop ${note.stop_index} said: ${excerpt}`] : []), ...quoteLines(note.geometry, note.context?.block), body || (note.voice_ms === null ? '(no text)' : "(a recording without a transcript; its owner can play it on the round's page)")].join('\n'))];
@@ -475,12 +547,17 @@ function purposeLines({ mode, origin }) {
 }
 const authorText = (reviewer) => (reviewer === null ? 'Owner' : `Guest ${JSON.stringify(reviewer)}`);
 function feedbackText(page, lead) {
-    const { round } = page;
+    const { round, media } = page;
     const state = round.approved_version ? `Approved v${round.approved_version}` : round.version ? `Version ${round.version}, ${round.state}` : round.state;
     const lines = [...(lead ? [lead] : []), `Round ${round.id} · ${state}${round.collection ? ` · [${round.collection}]` : ''} · ${round.url}`];
+    for (const item of media ?? [])
+        lines.push(mediaLine(item));
+    const isAudioRound = media !== undefined;
+    const mediaIds = new Set((media ?? []).map(item => item.id));
     const quoted = [
-        ...(round.title ? [`Title: ${round.title}`] : []),
-        ...page.submissions.flatMap(s => [`${authorText(s.reviewer)} · ${s.created_at}`, ...s.notes.flatMap(note => noteLines(note, s.version))]),
+        ...(round.title ? [isAudioRound ? `Title: ${JSON.stringify(round.title)}` : `Title: ${round.title}`] : []),
+        ...mediaQuotedLines(media),
+        ...page.submissions.flatMap(s => [`${authorText(s.reviewer)} · ${s.created_at}`, ...s.notes.flatMap(note => noteLines(note, s.version, mediaIds, isAudioRound))]),
         ...(page.findings ? ['Accepted findings', ...page.findings.flatMap(finding => findingLines(finding, false))] : []),
     ];
     lines.push(...purposeLines(round));
@@ -519,16 +596,20 @@ function collectionText({ collection, latest, open_rounds, open_rounds_may_be_mo
         ...(missing.length ? [missing.join('\n')] : []),
     ].join('\n\n');
 }
-function inspectText(bin, { round, screens, engine_passes, stops }, files) {
+function inspectText(bin, { round, screens, media, engine_passes, stops }, files) {
     const state = round.approved_version ? `Approved v${round.approved_version}` : round.version ? `Version ${round.version}, ${round.state}` : round.state;
     const lines = [`Round ${round.id} · ${state}${round.collection ? ` · [${round.collection}]` : ''} · ${round.url}`];
     lines.push(...purposeLines(round));
     for (const { id, device, viewport, blocks } of screens)
         lines.push(`${blocks ? `document  ${blocks} block${blocks === 1 ? '' : 's'}` : `${device.padEnd(7)}  ${viewport.w}x${viewport.h}`}  screen ${id}${files.has(id) ? `  ${files.get(id)}` : ''}`);
-    if (!screens.length)
+    for (const item of media ?? [])
+        lines.push(mediaLine(item));
+    const isAudioRound = media !== undefined;
+    if (!screens.length && !media?.length)
         lines.push(`No screens on this version yet${round.snapshot ? ` (${round.snapshot.failure ?? round.snapshot.state})` : ''}.`);
     const quoted = [
-        ...(round.title ? [`Title: ${round.title}`] : []),
+        ...(round.title ? [isAudioRound ? `Title: ${JSON.stringify(round.title)}` : `Title: ${round.title}`] : []),
+        ...mediaQuotedLines(media),
         ...screens.flatMap(({ id, name }) => (name ? [`Screen ${id} is called ${name}`] : [])),
         ...(stops ?? []).flatMap(stop => [
             `- [${[`stop ${stop.index}`, whereText(stop.geometry), `screen ${stop.screen_id}`, stop.replies === 1 ? '1 reply' : `${stop.replies} replies`].join(' · ')}]`, ...indented([...quoteLines(stop.geometry), stop.text].join('\n'))
@@ -616,13 +697,23 @@ export async function runCli(argv, io) {
     const json = argv.includes('--json');
     const bin = io.bin ?? invokedBin(process.argv[1], io.node?.script);
     const secrets = new Set([io.env.TAC_API_KEY]);
-    const write = (stream, text) => io[stream](`${redact(plainText(text), secrets)}\n`);
+    const write = (stream, raw) => {
+        const text = wellFormed(raw);
+        io[stream](`${redact(plainText(text), secrets)}\n`);
+    };
+    const outBytes = (raw) => {
+        const text = wellFormed(raw);
+        return Buffer.byteLength(`${redact(plainText(text), secrets)}\n`, 'utf8');
+    };
     try {
         const parsed = parseArgs(argv, bin);
         if (parsed.flags.has('version')) {
             write('stdout', json ? JSON.stringify({ version: VERSION }) : VERSION);
             return EXIT.ok;
         }
+        const guessed = !parsed.command && !parsed.flags.has('help') && io.stdin !== undefined && io.stdin.isTTY !== true;
+        if (guessed)
+            parsed.command = 'mcp';
         if (parsed.flags.has('help') || !parsed.command) {
             const texts = helpTexts(bin);
             const help = Object.hasOwn(texts, parsed.command) ? texts[parsed.command] : undefined;
@@ -672,6 +763,12 @@ export async function runCli(argv, io) {
                 print(note, noteText(note));
                 return EXIT.ok;
             }
+            case 'check': {
+                const again = parsed.flags.has('again');
+                const check = await checkPage(positional(parsed, 'page URL'), { ...http, edgeUrl: io.env.TAC_EDGE_URL, allowLocal, again, now: io.now, sleep: io.sleep });
+                print(check, checkText(check, again));
+                return check.status === 'done' ? EXIT.ok : isOver(check) ? EXIT.upstream : EXIT.wait_timeout;
+            }
             case 'capture': {
                 const collection = collectionFlag(parsed);
                 const round = await (await client()).capture(positional(parsed, 'page URL'), one(parsed, 'title'), undefined, { collection });
@@ -717,7 +814,11 @@ export async function runCli(argv, io) {
                 const timeoutMs = seconds(one(parsed, 'timeout'), 'timeout', WAIT_DEFAULTS.timeoutMs, 0, WAIT_DEFAULTS.maxTimeoutMs);
                 const intervalMs = seconds(one(parsed, 'interval'), 'interval', WAIT_DEFAULTS.intervalMs, WAIT_DEFAULTS.minIntervalMs, WAIT_DEFAULTS.maxIntervalMs);
                 const after = cursorFlag(parsed);
-                const result = await (await client()).wait(roundId, { timeoutMs, intervalMs, after });
+                const budget = {
+                    maxBytes: OUTPUT_MAX_BYTES,
+                    measure: page => outBytes(json ? safeJson({ ...page, status: 'capture_failed', polls: 999_999 }, 2) : feedbackText(page, WAIT_LINES.capture_failed)),
+                };
+                const result = await (await client()).wait(roundId, { timeoutMs, intervalMs, after, budget });
                 print(result, feedbackText(result, WAIT_LINES[result.status]));
                 return WAIT_EXIT[result.status];
             }
@@ -745,14 +846,18 @@ export async function runCli(argv, io) {
                         throw new AgentKitError('usage', '--latest goes with --collection <slug>.');
                     const roundId = roundReference(positional(parsed, 'round id'));
                     const after = cursorFlag(parsed);
-                    const page = await (await client()).pull(roundId, after);
+                    const budget = {
+                        maxBytes: OUTPUT_MAX_BYTES,
+                        measure: page => outBytes(json ? safeJson(page, 2) : pulledText(page, after)),
+                    };
+                    const page = await (await client()).pull(roundId, after, undefined, { budget });
                     print(page, pulledText(page, after));
                     return EXIT.ok;
                 }
                 if (parsed.flags.has('after'))
                     throw new AgentKitError('usage', '--after goes with a round. Each round has its own cursor.');
                 const pull = await pullCollection(await client(), collection, { latest }, {
-                    bytes: page => Buffer.byteLength(redact(json ? safeJson([[page]], 2) : pulledText(page))),
+                    bytes: page => outBytes(json ? safeJson([[page]], 2) : pulledText(page)),
                     next: (id, after) => `${bin} rounds pull ${id}${after === undefined ? '' : ` --after ${after}`}`,
                 });
                 print(pull, collectionText(pull));
@@ -788,9 +893,20 @@ export async function runCli(argv, io) {
                 };
                 let failed = false;
                 let sawChange = false;
+                const watchBudget = {
+                    maxBytes: OUTPUT_MAX_BYTES,
+                    measure: page => {
+                        const fakeChange = { reasons: ['notes', 'version', 'approved'], since: { cursor: 0, version: 1, approved_version: null, state: 'open' }, page };
+                        if (json)
+                            return outBytes(safeJson({ event: 'change', collection, reasons: fakeChange.reasons, since: fakeChange.since, ...page }));
+                        const text = changeText(collection, fakeChange);
+                        const next = command === undefined ? watchNextText(bin, page, collection, statePath, once) : '';
+                        return outBytes(`${text}\n${next ? `${next}\n` : ''}`);
+                    },
+                };
                 const finalState = await watchCollection(await client(), collection, {
                     intervalMs, once, signal: io.signal, sleep: io.sleep,
-                    watermarks: initialState?.watermarks, newest: initialState?.newest,
+                    watermarks: initialState?.watermarks, newest: initialState?.newest, budget: watchBudget,
                 }, {
                     ready: async (open, state) => {
                         write('stderr', `Watching ${collection}: ${open} open round${open === 1 ? '' : 's'}, a look every ${intervalMs / 1000} s. Notes from before now: ${bin} rounds pull --collection ${collection}`);
@@ -998,6 +1114,19 @@ export async function runCli(argv, io) {
                 const watchFile = stateArg ?? hookWatchStatePath(cwd, watchCollectionSlug, io.env);
                 const initialState = await readWatchState(watchFile, watchCollectionSlug);
                 const changes = [];
+                const hookWatchBudget = {
+                    maxBytes: OUTPUT_MAX_BYTES,
+                    measure: page => {
+                        const fakeChange = { reasons: ['notes', 'version', 'approved'], since: { cursor: 0, version: 1, approved_version: null, state: 'open' }, page };
+                        if (json)
+                            return outBytes(safeJson({ action: 'feedback', collection: watchCollectionSlug, changes: [fakeChange], watermarks: {} }));
+                        const text = changeText(watchCollectionSlug, fakeChange);
+                        if (hookClient === 'claude' || hookClient === 'cursor') {
+                            return outBytes(safeJson({ systemMessage: `New tac.so feedback in ${watchCollectionSlug} (1 round).`, additionalContext: text }));
+                        }
+                        return outBytes(text);
+                    },
+                };
                 const finalState = await watchCollection(await client(), watchCollectionSlug, {
                     intervalMs: WATCH.intervalMs,
                     once: true,
@@ -1007,6 +1136,7 @@ export async function runCli(argv, io) {
                     sleep: io.sleep,
                     watermarks: initialState?.watermarks,
                     newest: initialState?.newest,
+                    budget: hookWatchBudget,
                 }, {
                     ready: async (_open, state) => {
                         await writeWatchState(watchFile, state);
@@ -1056,6 +1186,13 @@ export async function runCli(argv, io) {
                 const watchFile = stateArg ?? hookWatchStatePath(cwd, watchCollectionSlug, io.env);
                 const initialState = await readWatchState(watchFile, watchCollectionSlug);
                 const changes = [];
+                const inboxBudget = {
+                    maxBytes: OUTPUT_MAX_BYTES,
+                    measure: page => {
+                        const fakeChange = { reasons: ['notes', 'version', 'approved'], since: { cursor: 0, version: 1, approved_version: null, state: 'open' }, page };
+                        return outBytes(json ? safeJson({ action: 'feedback', collection: watchCollectionSlug, changes: [fakeChange], watermarks: {} }) : changeText(watchCollectionSlug, fakeChange));
+                    },
+                };
                 const finalState = await watchCollection(await client(), watchCollectionSlug, {
                     intervalMs: WATCH.intervalMs,
                     once: true,
@@ -1065,6 +1202,7 @@ export async function runCli(argv, io) {
                     sleep: io.sleep,
                     watermarks: initialState ? initialState.watermarks : {},
                     newest: initialState?.newest,
+                    budget: inboxBudget,
                 }, {
                     ready: async (_open, state) => {
                         await writeWatchState(watchFile, state);
@@ -1193,8 +1331,17 @@ export async function runCli(argv, io) {
                     throw new AgentKitError('usage', 'mcp takes no arguments.');
                 if (!io.stdin)
                     throw new AgentKitError('usage', 'mcp needs a stdin stream.');
-                await serveMcp(io.stdin, text => io.stdout(text), { bin, env: io.env, credentials: io.credentials, onSecret: secret => secrets.add(secret), fetch: io.fetch, allowLocal, debug, now: io.now, sleep: io.sleep, signal: io.signal });
-                return EXIT.ok;
+                let heard = false;
+                const onHeard = () => {
+                    heard = true;
+                    if (guessed)
+                        write('stderr', `${bin} ${VERSION}: serving MCP on stdin and stdout. For the commands, run ${bin} --help.`);
+                };
+                await serveMcp(io.stdin, text => io.stdout(text), { bin, env: io.env, credentials: io.credentials, onSecret: secret => secrets.add(secret), onHeard, fetch: io.fetch, allowLocal, debug, now: io.now, sleep: io.sleep, signal: io.signal });
+                if (!guessed || heard || io.signal?.aborted)
+                    return EXIT.ok;
+                write('stdout', helpTexts(bin)['']);
+                return EXIT.usage;
             }
         }
         throw new AgentKitError('usage', 'Unknown command.');

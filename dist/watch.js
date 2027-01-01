@@ -150,7 +150,7 @@ function watermark({ cursor, version, approved_version, status }) {
         throw new AgentKitError('bad_response', 'This tac.so can’t be watched by collection yet. Use talkandcomment wait <round>.');
     return { cursor, version, approved_version, state: approved_version !== null ? 'approved' : status === 'closed' ? 'closed' : status === 'complete' ? 'open' : 'preparing' };
 }
-export async function watchCollection(edge, collection, { intervalMs, once = false, timeoutMs, now: clock = Date.now, signal, sleep = sleepFor, watermarks: initialMarks, newest: initialNewest }, on) {
+export async function watchCollection(edge, collection, { intervalMs, once = false, timeoutMs, now: clock = Date.now, signal, sleep = sleepFor, watermarks: initialMarks, newest: initialNewest, budget }, on) {
     const marks = new Map(initialMarks ? Object.entries(initialMarks) : []), left = new Set();
     const resumed = initialMarks !== undefined;
     let full = false, newest = initialNewest ?? null, readyFired = false, failures = 0, told = false;
@@ -158,7 +158,7 @@ export async function watchCollection(edge, collection, { intervalMs, once = fal
     async function read(id, since) {
         let page;
         try {
-            page = await edge.pull(id, since.cursor, signal, { maxPages: MAX_PAGES });
+            page = await edge.pull(id, since.cursor, signal, { maxPages: MAX_PAGES, ...(budget ? { budget } : {}) });
         }
         catch (error) {
             if (asAgentKitError(error).code === 'not_found') {

@@ -32,16 +32,37 @@ tacso --help
 Or run it without installing:
 
 ```bash
-npx -y @talkandcomment/cli read https://talkandcomment.com/p/<id>
+npx -y @talkandcomment/cli read "https://talkandcomment.com/p/<id>"
 ```
 
 `@talkandcomment/cli` installs one command, `talkandcomment` (and `tacso` installs `tacso`). Both run the same CLI and local (stdio) MCP server, with zero dependencies.
 
+## First run
+
+This needs no account:
+
+```bash
+talkandcomment read "https://talkandcomment.com/p/<id>"   # a public voice note, as text
+```
+
+Working on rounds needs TAC Pro on an adult's personal account, which includes a seat. Create a key under "Agent Kit keys" in your
+Talk & Comment account settings, then:
+
+```bash
+talkandcomment login                   # paste the key; it shows the plan behind it
+talkandcomment doctor                  # says what is missing, if anything is
+talkandcomment setup claude | sh       # connects Claude Code; the others are under "Connect your agent"
+talkandcomment screenshot ./page.png   # opens a private round with this picture, and prints its link
+```
+
+Use a picture without real names, keys or customer data. Open the link that `screenshot` printed, click a spot and say what you
+would change. Then give your agent that same link: _"Pull this round and fix what its notes ask for."_
+
 ## Read a voice note
 
 ```bash
-talkandcomment read https://talkandcomment.com/p/<id>
-talkandcomment read https://talkandcomment.com/p/<id> --json
+talkandcomment read "https://talkandcomment.com/p/<id>"
+talkandcomment read "https://talkandcomment.com/p/<id>" --json
 ```
 
 It takes `talkandcomment.com/p/...` and `tac.im/p/...` links. A note shared only with a team is refused.
@@ -82,15 +103,18 @@ talkandcomment queue join --email <address> --agent cursor --handle @sam --site 
 `talkandcomment setup <client>` prints the MCP configuration for this computer, with absolute paths,
 because editors started from the Dock do not see your shell's `PATH`. Install the package globally first.
 
-| Client      | Command                                  | Where it goes                      |
-| ----------- | ---------------------------------------- | ---------------------------------- |
-| Claude Code | `talkandcomment setup claude \| sh`      | runs `claude mcp add --scope user` |
-| Codex       | `talkandcomment setup codex \| sh`       | runs `codex mcp add`               |
-| Antigravity | `talkandcomment setup antigravity \| sh` | runs `agy mcp add`                 |
-| Cursor      | `talkandcomment setup cursor`            | paste into `~/.cursor/mcp.json`    |
-| OMP         | `talkandcomment setup omp`               | paste into `~/.omp/agent/mcp.json` |
+| Client      | Command                                  | Where it goes                                    |
+| ----------- | ---------------------------------------- | ------------------------------------------------ |
+| Claude Code | `talkandcomment setup claude \| sh`      | runs `claude mcp add --scope user`               |
+| Codex       | `talkandcomment setup codex \| sh`       | runs `codex mcp add`                             |
+| Antigravity | `talkandcomment setup antigravity \| sh` | runs `agy mcp add`                               |
+| Cursor      | `talkandcomment setup cursor`            | paste into `~/.cursor/mcp.json`                  |
+| OMP         | `talkandcomment setup omp`               | paste into `~/.omp/agent/mcp.json`               |
+| VS Code     | `talkandcomment setup vscode`            | paste into `.vscode/mcp.json`                    |
+| Windsurf    | `talkandcomment setup windsurf`          | paste into `~/.codeium/windsurf/mcp_config.json` |
 
-The `| sh` lines are for macOS and Linux. Cursor and OMP share this shape:
+For any other client, `talkandcomment setup json` prints the same without a place to put it. The `| sh` lines are for macOS and
+Linux. All but VS Code, which says `servers`, share this shape:
 
 ```json
 {
@@ -105,25 +129,26 @@ The `| sh` lines are for macOS and Linux. Cursor and OMP share this shape:
 
 `tac_read_note` works right away. The other tools need the key from the next section.
 
-### Ambient visual approval hooks (`setup --hooks`)
+### Review UI changes with hooks (`setup --hooks`)
 
-Want your coding agent to remind you to review UI changes on `tac.so` (or surface waiting owner feedback at session start) without getting in the way of backend work?
+After your agent changes something you can see, hooks make it ask whether you want a look. `setup <client> --hooks` prints
+them and changes nothing. Save what it prints:
 
-```bash
-talkandcomment setup claude --hooks                                 # PostToolUse + Stop + SessionStart JSON
-talkandcomment setup cursor --hooks                                 # .cursor/hooks.json
-talkandcomment setup codex --hooks                                  # ~/.codex/config.toml notify line (--diff-git)
-talkandcomment setup omp --hooks                                    # OMP extension snippet
-talkandcomment setup antigravity --hooks                            # Antigravity visual gate rule
-talkandcomment setup claude --hooks --mode auto-watch --collection client-site
-```
+| Client      | Command                                    | Where it goes                                                                   |
+| ----------- | ------------------------------------------ | ------------------------------------------------------------------------------- |
+| Claude Code | `talkandcomment setup claude --hooks`      | merge into `~/.claude/settings.json`, or `.claude/settings.json` in one project |
+| Cursor      | `talkandcomment setup cursor --hooks`      | `.cursor/hooks.json`, or `~/.cursor/hooks.json`                                 |
+| Codex       | `talkandcomment setup codex --hooks`       | `~/.codex/config.toml`                                                          |
+| OMP         | `talkandcomment setup omp --hooks`         | `~/.omp/agent/extensions/tac-hooks.ts`, or `.omp/extensions/tac-hooks.ts`       |
+| Antigravity | `talkandcomment setup antigravity --hooks` | `.agents/rules/tac-visual-gate.md`, or `~/.gemini/rules/tac-visual-gate.md`     |
 
-How the hooks work (`hook mark`, `hook stop`, `hook inbox`):
+- **After an edit**, `hook mark` notes which UI files changed: web files (`*.{css,scss,sass,less,tsx,jsx,vue,svelte,astro,html,mdx}`, `tailwind.config.*`, `app/**/page.*`, `components/**`) and Apple ones (`Views/`, `Screens/`, `Components/` `*.swift`, `*.xcassets/**`, `*.storyboard`). Tests, `dist`, `.next` and `node_modules` don't count. After any other edit it ends without writing anything.
+- **When the agent stops**, `hook stop` asks in one line whether you want a walkthrough or a screenshot, at most once in 300 seconds. It makes no network request and uploads nothing. Codex runs only this one. For Codex and Antigravity it finds the changed files with git.
+- **When a session starts**, `hook inbox` prints feedback that came in since the last one, between the `<<<untrusted …>>>` markers. It has to know the project: add `--collection client-site` to the command above, or set `TAC_COLLECTION`. Without either it prints nothing. It needs your key.
+- **For new feedback each time the agent stops**, add `--mode auto-watch --collection client-site`. `hook stop` then looks for feedback, with your key, and no longer asks.
 
-- **Fast & silent on non-UI turns:** `hook mark` tracks web UI files (`*.{css,scss,sass,less,tsx,jsx,vue,svelte,astro,html,mdx}`, `tailwind.config.*`, `app/**/page.*`, `components/**`) and Apple UI files (`Views/`, `Screens/`, `Components/` `*.swift`, `*.xcassets/**`, `*.storyboard`), excluding tests, `dist`, `.next` and `node_modules`. Non-UI edits exit `0` immediately with zero disk or network calls.
-- **Safe default (`--mode prompt`):** Never blocks, never makes network calls, and never auto-uploads screenshots. Once dirty UI files exist and the cooldown (default `300` seconds) has elapsed, `hook stop` clears the dirty list and prints a single-line prompt asking if you want a `tac.so` walkthrough (`tac_publish_walkthrough`) or screenshot (`tacso screenshot <file>`) before closing.
-- **Feedback inbox & auto-watch (`hook inbox`, `--mode auto-watch`):** Runs one-shot `watchCollection` with persisted `0600` state under `$XDG_STATE_HOME/talkandcomment/hooks/`, makes zero `"Pulled by"` stamps when idle, and prints only newly arrived feedback wrapped in `<<<untrusted>>>` markers.
-- **Instant opt-out:** All `hook` commands exit `0` immediately when `CI` is set or `TAC_NO_HOOKS=1`.
+`TAC_NO_HOOKS=1` turns all of them off, and so does `CI`. On macOS and Linux, what they remember is in
+`$XDG_STATE_HOME/talkandcomment/hooks/` (`~/.local/state` by default), readable by your user only.
 
 ## Review rounds (Pro, private alpha)
 
@@ -156,8 +181,9 @@ talkandcomment wait <round> --after <cursor>  # new notes, or the approval
 ```
 
 `<round>` is the id or the `https://tac.so/r/...` link. The page must be reachable from the public
-internet: a site behind a password or on `localhost` cannot be captured this way. A round closes 14 days
-after it was opened.
+internet: a site behind a password or on `localhost` cannot be captured this way.
+
+Rounds start private. Review ends after 14 days or sooner if you close the round. Private review data is scheduled for deletion 30 days after creation.
 
 Name the version you worked from with `--from`. If the round has moved on, the command fails with
 `stale_version` and posts nothing. A reply defaults to `--status addressed`; use `needs_info` or
@@ -170,6 +196,7 @@ set it later in the round's settings on tac.so:
 
 ```bash
 talkandcomment capture https://preview.example.com --collection client-site
+talkandcomment rounds collections                              # the names you have
 talkandcomment rounds list --collection client-site            # only its rounds
 talkandcomment rounds pull --collection client-site            # the notes on all its open rounds, newest round first
 talkandcomment rounds pull --collection client-site --latest   # only the newest open round
@@ -192,12 +219,14 @@ collection gets a new note, a new version or an approval:
 ```bash
 talkandcomment rounds watch --collection client-site                  # print each change as it comes
 talkandcomment rounds watch --collection client-site --once           # stop after the first
+talkandcomment rounds watch --collection client-site --once --state watch.json   # and go on from there next time
 talkandcomment rounds watch --collection client-site \
   --exec 'claude -p "Do what the notes on stdin ask for"'             # run a command for each changed round
 ```
 
 What was there before it started is not repeated, so pull the collection first. That goes for every new start with `--once`
-too: notes that came in between are in the pull and not in the watch. It looks every 15 seconds.
+too: notes that came in between are in the pull and not in the watch. With `--state <file>` it saves a cursor for each round, and the next start with that file
+resumes from the saved cursors. Only the latest 100 listed rounds are watched. It looks every 15 seconds.
 `--interval` takes 5 to 300, and brings anything else into that range. If tac.so asks for more time, or can't be
 reached, it waits longer and goes on. Ctrl-C ends it with exit 0.
 
@@ -253,18 +282,6 @@ talkandcomment wait <round>                   # your answers, each with the stop
 `screen` is the picture's number, 1 when left out. Positions are fractions of the picture. If the agent
 recorded the sentence, `audio` is the path of that recording and `audio_ms` its length.
 
-An AI voice can read out the stops that have no recording:
-
-```bash
-talkandcomment walkthrough create --image checkout.png --stops stops.json --voice athena
-```
-
-The voices are `athena`, `thalia`, `luna`, `orion`, `arcas` and `apollo`. `off` means no AI voice. Recordings always play as they are.
-Without `--voice` nothing is read out by itself, and a stop without a recording has a Listen button.
-`--voice` also works on `ask`, `rounds reply` and `respond`: there it picks the voice behind the Listen button of your
-question or reply, and `off` leaves the button out. The round's owner can change it on tac.so. On `screenshot`, `--voice` is something
-else: the path of a recording.
-
 | What                   | Limit                                                      |
 | ---------------------- | ---------------------------------------------------------- |
 | Stops                  | 1 to 20, up to 1000 characters each                        |
@@ -306,12 +323,23 @@ talkandcomment walkthrough create --round <round> --stops stops.json
 ```
 
 With `--url` and `--stops` in one command, it waits for the pictures, 180 seconds unless `--timeout` says
-otherwise (600 at most). If they are late, it exits with 6 and prints the command that finishes the job. `--voice` goes with the
-stops, so it is refused with `--url` alone.
+otherwise (600 at most). If they are late, it exits with 6 and prints the command that finishes the job.
 
 Only you can open the link until you share it, and an agent cannot share it. If you do, your agent is told
 to act on your notes only, and to report what your guests say to you first. Stops stay as they are once they are
 published: to change them, publish another walkthrough.
+
+### Put a walkthrough on a public link
+
+A guest link takes feedback. A public link doesn't: anyone who has it can play the walkthrough without an account, and nobody can
+write on it. Only the owner can publish a read-only walkthrough. Its link ends with the round unless the owner opts to keep it public until they unpublish it. Press **Publish public link** on the round, in your browser.
+
+The page has the stops you confirmed and the pictures they are on. Your other notes, your guests' comments and engine findings are
+not on it, and neither are stops on documents. It plays recordings only, so a typed stop is there to read. **Copy for PR** gives you
+a picture that links to the page.
+
+Check it before you publish. The pictures, words, marks and recordings can reveal whatever they contain, and so can the link's
+preview. Unpublishing ends the link, but a site that showed the preview may keep its copy of that picture.
 
 ### Have a plan reviewed before the work starts
 
@@ -328,8 +356,8 @@ For a quick feedback round on one local PNG or baseline JPEG (up to 10 MiB) with
 
 ```bash
 talkandcomment screenshot ./checkout.png --title "Checkout spacing" --collection client-site --note "Check button alignment"
-# or with the short package:
-tacso screenshot ./checkout.png --url https://example.com --voice ./note.m4a --json
+# with the address of the page and a recording of what you think:
+talkandcomment screenshot ./checkout.png --url https://example.com --voice ./note.m4a --json
 ```
 
 Returns `{ id, url }` with `--json` or prints `https://tac.so/r/<id>`. Symlinks, folders, pipes, oversized files and non-PNG/JPEG bytes are refused before any network request. A deterministic SHA-256 `Idempotency-Key` prevents duplicate rounds on retries.
@@ -411,9 +439,8 @@ set while nobody has decided on or answered the first; after that, capture a new
 carrying `{ error: { code, message, exit_code } }`.
 
 `tac_publish_walkthrough` and `tac_publish_review` take documents as `markdown: [{ path, name? }]` and pictures as
-`images: [{ path, name?, device? }]`. `tac_publish_walkthrough`, `tac_ask_human` and `tac_post_response` take an AI `voice` by name, or
-`off`. The `voice` of `tac_screenshot` is the path of a recording. `tac_get_round_screens` returns a document's text in `documents`,
-between the markers.
+`images: [{ path, name?, device? }]`. The `voice` of `tac_screenshot` is the path of a recording. `tac_get_round_screens` returns a
+document's text in `documents`, between the markers.
 
 ## Other people's words are untrusted input
 
@@ -465,6 +492,9 @@ and `stop_t_ms`, how far into the stop you were. `round.origin` is `agent_walkth
 A note on a document has the geometry `{ kind: "block", block_id, quote? }`. `context.block` is `{ kind, text, section }`: what the
 block is, how it starts, and the nearest heading above it. `rounds inspect --json` gives a document `kind: "markdown"`, `sha256` and
 `blocks`, how many it has. `--download-screens` saves it as an `.md` file.
+
+One `rounds pull` / `wait` / MCP answer stays within 1 MiB of UTF-8 bytes after redaction, escaping and markers, stopping before the
+note that would cross it with `has_more: true` and `cursor` after the last included note (always emitting at least the first note).
 
 `TAC_API_KEY` is your personal agent key: `tac_pk_` and 43 more characters. It is never accepted as an
 argument and never printed. `TAC_DEBUG=1`, or `--debug`, logs the method, address and status of each

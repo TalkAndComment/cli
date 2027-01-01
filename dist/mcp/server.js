@@ -1,8 +1,9 @@
 import { roundReference } from '../artifact.js';
+import { checkPage, isOver } from '../audit.js';
 import { COLLECTION_PULL, pullCollection } from '../collection.js';
 import { resolveKey } from '../credentials.js';
 import { doctor } from '../doctor.js';
-import { EdgeClient, LIMITS } from '../edge-client.js';
+import { EdgeClient, LIMITS, OUTPUT_MAX_BYTES } from '../edge-client.js';
 import { ENGINE_LIMITS, FINDINGS_INPUT, readEnginePass } from '../engine.js';
 import { AgentKitError, asAgentKitError } from '../errors.js';
 import { isRecord } from '../http.js';
@@ -14,6 +15,7 @@ import { kitText } from '../setup.js';
 import { fence, safeJson } from '../untrusted.js';
 import { assertCollection, COLLECTION, resolveBaseUrl, resolveEdgeUrl } from '../url-policy.js';
 import { VERSION } from '../version.js';
+import { GUIDE, GUIDE_TEXT, PROMPTS, promptText } from './guide.js';
 import { assertVoice, VOICE_CHOICES } from '../voices.js';
 import { DEVICES, planWalkthrough, readScreens, REVIEW_SCREENS, sendWalkthrough, STOPS_INPUT, WALKTHROUGH_LIMITS } from '../walkthrough.js';
 import { parseWatermarks, WATCH, watchCollection } from '../watch.js';
@@ -37,6 +39,11 @@ class WithPictures {
         ]);
     }
 }
+const READS = { readOnlyHint: true, destructiveHint: false, openWorldHint: true };
+const WRITES = { readOnlyHint: false, destructiveHint: false, openWorldHint: true };
+const REPLACES = { readOnlyHint: false, destructiveHint: true, openWorldHint: true };
+const PULLED = "Each call records a 'Pulled by' mark for the owner.";
+const PRO = 'Needs a Pro key.';
 const stringProp = (description, maxLength) => ({ type: 'string', description, ...(maxLength ? { maxLength } : {}) });
 function stringArg(args, name, required) {
     const value = args[name];
@@ -105,6 +112,8 @@ function checkArgs(args, allowed) {
 }
 export function buildTools(deps) {
     const { allowLocal = false, bin = 'tacso' } = deps;
+    const redactOutput = deps.redact ?? (text => redact(text, new Set([deps.env.TAC_API_KEY])));
+    const mcpLineBytes = (value, id = '0'.repeat(32)) => Buffer.byteLength(`${redactOutput(JSON.stringify({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: fence(safeJson(value)) }], isError: false } }))}\n`, 'utf8');
     const http = { fetch: deps.fetch, debug: deps.debug, signal: deps.signal };
     let client;
     const connect = async () => {
@@ -159,8 +168,10 @@ export function buildTools(deps) {
     const tools = [
         {
             name: 'tac_read_note',
+            title: 'Read a voice note',
+            annotations: READS,
             untrusted: true,
-            description: 'Read a public Talk and Comment voice note by link (talkandcomment.com/p/<id>, tac.im/p/<id>) or uid. Returns title, transcript, duration, source and pointer positions when present. No key needed.',
+            description: 'Find out what someone says in a public Talk & Comment voice note, from its link (talkandcomment.com/p/<id>, tac.im/p/<id>) or id. Returns the title, transcript, length, the site it was recorded on, and where the person pointed if that was recorded. Free, no key. A tac.so/r/ link is a review round: read that with tac_pull_round.',
             inputSchema: { type: 'object', properties: { url: stringProp('Voice note link or uid.', 2048), format: { type: 'string', enum: ['json', 'md'] } }, required: ['url'], additionalProperties: false },
             call: async (args, signal) => {
                 checkArgs(args, ['url', 'format']);
@@ -171,9 +182,43 @@ export function buildTools(deps) {
             },
         },
         {
-            name: 'tac_capture_page',
+            name: 'tac_check_page',
+            title: 'Check a live page',
+            annotations: WRITES,
             untrusted: true,
-            description: 'Pro Agent Kit: capture a public http(s) page on tac.so and open a review round. Returns the round id and its link.',
+            description: 'Check how a live public web page looks, without a person: for a quick UX check of a URL, or after a deploy. tac.so opens the page, takes a desktop and a phone screenshot of its first screen, and measures things like weak contrast, tiny or cut-off text, empty space and crowding. ' +
+                'Returns up to 5 findings, each with its place, the number measured, a suggested change, and refuted_by, which says what would prove it wrong. Free, no key, a few new checks an hour. ' +
+                'Anyone who has result_url can see the screenshots for a day, so never send an address that leads to private data. One whose query or fragment names a token, key or code is refused. It can\'t open localhost or a page behind a sign-in. For what people think of a page use tac_capture_page.',
+            inputSchema: {
+                type: 'object',
+                properties: {
+                    url: stringProp('Address of the public page, with https://. What comes after a # is left out.', 2048),
+                    again: { type: 'boolean', description: 'Take new screenshots, for a page you have changed since. Left out, a check of the same address from the last hour is returned. tac.so takes new ones 2 minutes after the last at the earliest: if reused is true, the findings are from created_at and say nothing about a later fix.' },
+                    timeout_seconds: { type: 'number', minimum: 0, maximum: MCP_WAIT.maxTimeoutMs / 1000, description: `How long to wait for the result. Default ${MCP_WAIT.timeoutMs / 1000}.` },
+                },
+                required: ['url'],
+                additionalProperties: false,
+            },
+            call: async (args, signal) => {
+                checkArgs(args, ['url', 'again', 'timeout_seconds']);
+                const { again = false } = args;
+                if (typeof again !== 'boolean')
+                    throw new AgentKitError('usage', 'again is true or false.');
+                const check = await checkPage(stringArg(args, 'url', true), {
+                    edgeUrl: deps.env.TAC_EDGE_URL, allowLocal, again, timeoutMs: secondsArg(args, 'timeout_seconds', MCP_WAIT.timeoutMs, 0, MCP_WAIT.maxTimeoutMs),
+                    fetch: deps.fetch, debug: deps.debug, now: deps.now, sleep: deps.sleep, signal: deps.signal && signal ? AbortSignal.any([deps.signal, signal]) : (signal ?? deps.signal),
+                });
+                if (!isOver(check))
+                    return { ...check, next: 'Not ready yet. Call tac_check_page with the same url and without again: it finds this check and uses up nothing.' };
+                return again && check.reused ? { ...check, next: 'These are not new screenshots. The last check of this page is under 2 minutes old, so this is its result. To see a later fix, call again with again set to true 2 minutes after created_at.' } : check;
+            },
+        },
+        {
+            name: 'tac_capture_page',
+            title: 'Get feedback on a public page',
+            annotations: WRITES,
+            untrusted: true,
+            description: `Get people's comments on a live public page. Opens a private review round on tac.so with a desktop and a phone picture of it, where they pin a spot and talk or type. Returns the round id and its link. ${PRO} For a local or signed-in screen use tac_screenshot; for an automatic check without a person use tac_check_page.`,
             inputSchema: { type: 'object', properties: { url: stringProp('Public page URL.', 2048), title: stringProp('Round title.', LIMITS.title), collection: collection('Project to file the round under, like client-site.') }, required: ['url'], additionalProperties: false },
             call: async (args, signal) => {
                 checkArgs(args, ['url', 'title', 'collection']);
@@ -183,7 +228,9 @@ export function buildTools(deps) {
         },
         {
             name: 'tac_publish_walkthrough',
-            description: 'Pro Agent Kit: show the account\'s owner what you just built. Use it after you build or change something visible, so they can watch what changed and answer by voice, right on the spot. ' +
+            title: 'Show what you built',
+            annotations: WRITES,
+            description: `Show the account's owner what you just built, as numbered stops on your own screenshots. For after you build or change something visible, so they can watch what changed and answer by voice, right on the spot. ${PRO} ` +
                 'How: look at your own screenshot first, then put each stop on the exact spot it talks about, with one or two short sentences, most important first. ' +
                 `Give exactly one of images (1 to ${WALKTHROUGH_LIMITS.pictures} pictures on this computer; markdown, for documents like a plan, can stand in for images or go with it, up to ${WALKTHROUGH_LIMITS.pictures} together, documents numbered first), url (a public page to capture) or round_id (a walkthrough you opened with url that has no stops yet). stops may be left out only with url: that opens the round, and you add the stops with round_id once you have seen the pictures with tac_get_round_screens. ` +
                 'Give the owner the link you get back. It is private to them: nobody else can open it unless they share it, and you cannot share it publicly. Then call tac_wait_review with the round id to hear the answers. status is published, or capturing when the pictures of url were not ready in time.',
@@ -212,7 +259,9 @@ export function buildTools(deps) {
         },
         {
             name: 'tac_publish_review',
-            description: `Pro Agent Kit: get a person to review a plan, a spec or any other Markdown document, or pictures, before you go on. Opens a private feedback round on 1 to ${REVIEW_SCREENS} screens: they mark a passage or a spot, comment by voice or text, and approve. ` +
+            title: 'Get a plan or pictures approved',
+            annotations: WRITES,
+            description: `Get a person to approve a plan, a spec or any other Markdown document, or pictures, before you go on. Opens a private feedback round on 1 to ${REVIEW_SCREENS} screens: they mark a passage or a spot, comment by voice or text, and approve. ${PRO} ` +
                 'How: publish version 1 and give the person the link. Call tac_wait_review with the round id. Change the document as the notes ask, then publish it again with round_id and from_version: that is the next version on the same link. ' +
                 'Wait again, with the cursor of the last wait as after, until round.state is approved. Only a person can approve, and the approval counts for that version alone. ' +
                 'Fails with stale_version if from_version is not the latest. For numbered stops that explain your work, use tac_publish_walkthrough instead.',
@@ -234,7 +283,9 @@ export function buildTools(deps) {
         },
         {
             name: 'tac_ask_human',
-            description: 'Pro Agent Kit: post the question reviewers should answer on a round (voice, pins or text).',
+            title: 'Ask reviewers a question',
+            annotations: WRITES,
+            description: `Ask the reviewers of an open round one question, when a note is unclear or two notes disagree. They answer by voice, pin or text, and tac_wait_review returns it. Everyone the owner shared the round with can read the question. ${PRO}`,
             inputSchema: {
                 type: 'object',
                 properties: { round_id: roundId, prompt: stringProp('Question for the reviewers.', LIMITS.prompt), choices: { type: 'array', items: stringProp('Choice.', LIMITS.choice), maxItems: LIMITS.choices }, from_version: fromVersion, voice: voice('AI voice behind the Listen button of the question. off means no AI voice, and leaves the button out.') },
@@ -255,8 +306,10 @@ export function buildTools(deps) {
         },
         {
             name: 'tac_list_rounds',
+            title: 'List review rounds',
+            annotations: READS,
             untrusted: true,
-            description: 'Pro Agent Kit: list your review rounds, open first, with status and review link. Start here when the user names a client or a page but no round. mode says what a round is for: feedback, or walkthrough, where the owner explains the page and asks for no changes. A walkthrough whose origin is agent_walkthrough is the other way round: an agent explains its work, and the owner\'s notes are feedback to act on. collection is the project a round is filed under.',
+            description: 'Find a review round when the user names a client or a page but gives no link. Lists your rounds, open first, with status and review link. Needs a Pro key. mode says what a round is for: feedback, or walkthrough, where the owner explains the page and asks for no changes. A walkthrough whose origin is agent_walkthrough is the other way round: an agent explains its work, and the owner\'s notes are feedback to act on. collection is the project a round is filed under.',
             inputSchema: { type: 'object', properties: { collection: collection('Only the rounds of this collection, like client-site.') }, additionalProperties: false },
             call: async (args, signal) => {
                 checkArgs(args, ['collection']);
@@ -266,7 +319,9 @@ export function buildTools(deps) {
         },
         {
             name: 'tac_list_collections',
-            description: 'Pro Agent Kit: list your project collections (including empty ones when supported by the server), sorted alphabetically.',
+            title: 'List projects',
+            annotations: READS,
+            description: `Find the name of a project that review rounds are filed under. Lists your collections in alphabetical order, including empty ones when the server supports that. ${PRO}`,
             inputSchema: { type: 'object', properties: {}, additionalProperties: false },
             call: async (args, signal) => {
                 checkArgs(args, []);
@@ -275,20 +330,24 @@ export function buildTools(deps) {
         },
         {
             name: 'tac_pull_round',
+            title: 'Read the feedback on a round',
+            annotations: WRITES,
             untrusted: true,
-            description: `Pro Agent Kit: every note on a round right now: text, voice transcript, version, and the pin or drawing position as fractions of the screenshot (x across, y down). ${BLOCK_NOTES}findings holds what a review engine suggested and the owner accepted: fix those too; findings_omitted counts older ones that did not fit. round.state is approved once a person approved it. ${WALKTHROUGH_NOTES}, and notes with a reviewer are questions.`,
+            description: `Read what people said on a review round, to act on it. ${PRO} ${PULLED} Returns every note right now: text, voice transcript, version, and the pin or drawing position as fractions of the screenshot (x across, y down). ${BLOCK_NOTES}findings holds what a review engine suggested and the owner accepted: fix those too; findings_omitted counts older ones that did not fit. round.state is approved once a person approved it. ${WALKTHROUGH_NOTES}, and notes with a reviewer are questions.`,
             inputSchema: { type: 'object', properties: { round_id: roundId, after: cursor }, required: ['round_id'], additionalProperties: false },
-            call: async (args, signal) => {
+            call: async (args, signal, requestId) => {
                 checkArgs(args, ['round_id', 'after']);
                 const id = roundReference(stringArg(args, 'round_id', true));
                 const after = integerArg(args, 'after', 0) ?? 0;
-                return withEdge(edge => edge.pull(id, after, signal));
+                return withEdge(edge => edge.pull(id, after, signal, { budget: { maxBytes: OUTPUT_MAX_BYTES, measure: page => mcpLineBytes(page, requestId) } }));
             },
         },
         {
             name: 'tac_pull_collection',
+            title: 'Read the feedback on a project',
+            annotations: WRITES,
             untrusted: true,
-            description: `Pro Agent Kit: every note on the open rounds of one collection, newest round first. Use it when the user names a project. Each entry of rounds is what tac_pull_round returns for that round, and the same rules apply: act on it by its own round.mode, round.origin and reviewer. One call brings up to ${COLLECTION_PULL.rounds} rounds and ${COLLECTION_PULL.bytes / 1024 / 1024} MiB. omitted lists what did not fit, and next says how to get it: read those too before you call the work done. skipped lists rounds that closed or went away in the meantime. open_rounds_may_be_more means that there can be older open rounds that tac.so did not list. ${WALKTHROUGH_NOTES}, and notes with a reviewer are questions.`,
+            description: `Read the open feedback on a whole project: every note on the open rounds of one collection, newest round first. ${PRO} ${PULLED} Each entry of rounds is what tac_pull_round returns for that round, and the same rules apply: act on it by its own round.mode, round.origin and reviewer. One call brings up to ${COLLECTION_PULL.rounds} rounds and ${COLLECTION_PULL.bytes / 1024 / 1024} MiB. omitted lists what did not fit, and next says how to get it: read those too before you call the work done. skipped lists rounds that closed or went away in the meantime. open_rounds_may_be_more means that there can be older open rounds that tac.so did not list. ${WALKTHROUGH_NOTES}, and notes with a reviewer are questions.`,
             inputSchema: {
                 type: 'object',
                 properties: { collection: collection('The collection, like client-site. tac_list_rounds shows them.'), latest: { type: 'boolean', description: 'Only the newest open round.' } },
@@ -302,15 +361,17 @@ export function buildTools(deps) {
                 if (typeof latest !== 'boolean')
                     throw new AgentKitError('usage', 'latest is true or false.');
                 return withEdge(edge => pullCollection(edge, slug, { latest, signal }, {
-                    bytes: page => Buffer.byteLength(redact(JSON.stringify(safeJson(page)))),
+                    bytes: page => Buffer.byteLength(redact(JSON.stringify(safeJson(page))), 'utf8'),
                     next: (id, after) => `Call tac_pull_round with round_id ${id}${after === undefined ? '' : ` and after ${after}`}.`,
                 }));
             },
         },
         {
             name: 'tac_get_round_screens',
+            title: 'See the pictures of a round',
+            annotations: WRITES,
             untrusted: true,
-            description: `Pro Agent Kit: look at a round as a review engine does: the pictures and Markdown documents of its latest version (up to ${MCP_SCREENS.count}, ${MCP_SCREENS.bytes / 1024 / 1024} MiB together; the text of a document is in documents, and point at its words with a block), their screen ids, and findings already posted with what the owner decided. Works for public captures and private browser screenshots. When round.origin is agent_walkthrough, stops lists the agent's own stops, each with the number of replies it got; the notes themselves come from tac_pull_round, and the owner's are the feedback to act on. With any other round whose mode is walkthrough, the owner is explaining the page to viewers, not asking for a review.`,
+            description: `See what reviewers see on a round, to find the spot a note is about or to review it yourself. ${PRO} ${PULLED} Returns the pictures and Markdown documents of its latest version (up to ${MCP_SCREENS.count}, ${MCP_SCREENS.bytes / 1024 / 1024} MiB together; the text of a document is in documents, and point at its words with a block), their screen ids, and findings already posted with what the owner decided. Works for public captures and private browser screenshots. When round.origin is agent_walkthrough, stops lists the agent's own stops, each with the number of replies it got; the notes themselves come from tac_pull_round, and the owner's are the feedback to act on. With any other round whose mode is walkthrough, the owner is explaining the page to viewers, not asking for a review.`,
             inputSchema: { type: 'object', properties: { round_id: roundId }, required: ['round_id'], additionalProperties: false },
             call: async (args, signal) => {
                 checkArgs(args, ['round_id']);
@@ -346,7 +407,9 @@ export function buildTools(deps) {
         },
         {
             name: 'tac_post_engine_findings',
-            description: `Pro Agent Kit: post a review engine's findings on the version you looked at, at most ${ENGINE_LIMITS.findings}, most important first. They are advice shown to the round's owner only, who accepts or dismisses each one. An engine reviews a version once; replace works while nobody has decided on or answered them.`,
+            title: 'Post findings from a checker',
+            annotations: REPLACES,
+            description: `Put what your own checker found (axe-core, Lighthouse, your own review) on the exact spots of a round, for its owner to triage. ${PRO} Posts at most ${ENGINE_LIMITS.findings} findings on the version you looked at, most important first. They are advice shown to the round's owner only, who accepts or dismisses each one. An engine reviews a version once; replace works while nobody has decided on or answered them.`,
             inputSchema: {
                 type: 'object',
                 properties: {
@@ -372,8 +435,10 @@ export function buildTools(deps) {
         },
         {
             name: 'tac_recapture_page',
+            title: 'Show the fixed page',
+            annotations: WRITES,
             untrusted: true,
-            description: 'Pro Agent Kit: after your fix is live at the original URL, capture it again as the next version on the same review link. Uses one capture. Fails with stale_version if from_version is not the latest.',
+            description: `Show reviewers the fixed page, once your fix is live at the original URL. Captures it again as the next version on the same review link. Uses one capture. Fails with stale_version if from_version is not the latest. ${PRO}`,
             inputSchema: { type: 'object', properties: { round_id: roundId, from_version: fromVersion }, required: ['round_id', 'from_version'], additionalProperties: false },
             call: async (args, signal) => {
                 checkArgs(args, ['round_id', 'from_version']);
@@ -386,8 +451,10 @@ export function buildTools(deps) {
         },
         {
             name: 'tac_wait_review',
+            title: 'Wait for feedback',
+            annotations: WRITES,
             untrusted: true,
-            description: `Pro Agent Kit: wait up to ${MCP_WAIT.maxTimeoutMs / 1000}s (default ${MCP_WAIT.timeoutMs / 1000}s) for new feedback or approval. status is feedback, approved, agent_offline, capture_failed, closed or timeout. On timeout, call again with the cursor as after. ${BLOCK_NOTES}${WALKTHROUGH_NOTES}.`,
+            description: `Wait for people to answer on a round you opened: up to ${MCP_WAIT.maxTimeoutMs / 1000}s (default ${MCP_WAIT.timeoutMs / 1000}s) for new feedback or approval. ${PRO} ${PULLED} status is feedback, approved, agent_offline, capture_failed, closed or timeout. On timeout, call again with the cursor as after. ${BLOCK_NOTES}${WALKTHROUGH_NOTES}.`,
             inputSchema: {
                 type: 'object',
                 properties: {
@@ -399,7 +466,7 @@ export function buildTools(deps) {
                 required: ['round_id'],
                 additionalProperties: false,
             },
-            call: async (args, signal) => {
+            call: async (args, signal, requestId) => {
                 checkArgs(args, ['round_id', 'timeout_seconds', 'interval_seconds', 'after']);
                 const id = roundReference(stringArg(args, 'round_id', true));
                 const options = {
@@ -407,13 +474,19 @@ export function buildTools(deps) {
                     intervalMs: secondsArg(args, 'interval_seconds', MCP_WAIT.intervalMs, MCP_WAIT.minIntervalMs, MCP_WAIT.maxIntervalMs),
                     after: integerArg(args, 'after', 0) ?? 0,
                     signal,
+                    budget: {
+                        maxBytes: OUTPUT_MAX_BYTES,
+                        measure: (page) => mcpLineBytes({ ...page, status: 'capture_failed', polls: 999_999 }, requestId),
+                    },
                 };
                 return withEdge(edge => edge.wait(id, options));
             },
         },
         {
             name: 'tac_post_response',
-            description: 'Pro Agent Kit: tell reviewers what you did about their feedback. status addressed marks it handled, needs_info asks for more, declined says why not. Only a person can approve the round.',
+            title: 'Tell reviewers what you did',
+            annotations: WRITES,
+            description: `Tell reviewers what you did about their feedback, once the work is done. status addressed marks it handled, needs_info asks for more, declined says why not. Only a person can approve the round. ${PRO}`,
             inputSchema: {
                 type: 'object',
                 properties: { round_id: roundId, summary: stringProp('Receipt for the reviewers.', LIMITS.summary), status: { type: 'string', enum: ['addressed', 'needs_info', 'declined'] }, from_version: fromVersion, voice: voice('AI voice behind the Listen button of the reply. off means no AI voice, and leaves the button out.') },
@@ -434,8 +507,11 @@ export function buildTools(deps) {
         },
         {
             name: 'tac_watch_collection',
+            title: 'Watch a project for new feedback',
+            annotations: WRITES,
             untrusted: true,
-            description: `Pro Agent Kit: watch a collection for up to ${MCP_WAIT.maxTimeoutMs / 1000}s (default ${MCP_WAIT.timeoutMs / 1000}s) without stamping "Pulled by" on idle polls. ` +
+            description: `Notice new feedback anywhere on a project, when you don't know which round it will come in on. Watches a collection for up to ${MCP_WAIT.maxTimeoutMs / 1000}s (default ${MCP_WAIT.timeoutMs / 1000}s). ${PRO} ` +
+                "Fetching a changed round records a 'Pulled by' mark for the owner; looks that find nothing new don't. " +
                 'Returns status "change" with changed rounds or "timeout", plus watermarks to pass on the next call so nothing is missed in between.',
             inputSchema: {
                 type: 'object',
@@ -462,7 +538,7 @@ export function buildTools(deps) {
                 required: ['collection'],
                 additionalProperties: false,
             },
-            call: async (args, signal) => {
+            call: async (args, signal, requestId) => {
                 checkArgs(args, ['collection', 'interval_seconds', 'timeout_seconds', 'watermarks']);
                 const slug = assertCollection(stringArg(args, 'collection', true));
                 const intervalMs = secondsArg(args, 'interval_seconds', WATCH.intervalMs, WATCH.minIntervalMs, WATCH.maxIntervalMs);
@@ -470,7 +546,17 @@ export function buildTools(deps) {
                 const watermarks = args.watermarks === undefined ? undefined : parseWatermarks(args.watermarks);
                 const changes = [];
                 const watchSignal = deps.signal && signal ? AbortSignal.any([deps.signal, signal]) : (signal ?? deps.signal);
-                const state = await withEdge(edge => watchCollection(edge, slug, { intervalMs, once: true, timeoutMs, now: deps.now, signal: watchSignal, sleep: deps.sleep, watermarks }, {
+                const state = await withEdge(edge => watchCollection(edge, slug, {
+                    intervalMs, once: true, timeoutMs, now: deps.now, signal: watchSignal, sleep: deps.sleep, watermarks,
+                    budget: {
+                        maxBytes: OUTPUT_MAX_BYTES,
+                        measure: (page) => mcpLineBytes({
+                            status: 'change',
+                            changes: [{ reasons: ['notes', 'version', 'approved'], since: { cursor: 0, version: 1, approved_version: null, state: 'open' }, page }],
+                            watermarks: {},
+                        }, requestId),
+                    },
+                }, {
                     ready: () => { },
                     full: () => { },
                     trouble: () => { },
@@ -483,7 +569,9 @@ export function buildTools(deps) {
         },
         {
             name: 'tac_doctor',
-            description: 'Check Node, personal key presence (never prints secrets), account plan, alpha seat, and tac.so connectivity.',
+            title: 'Check the setup',
+            annotations: READS,
+            description: 'Find out why a tac_ tool does not work. Checks Node, whether there is a key (never prints it), the plan, the alpha seat and the connection to tac.so. Works without a key.',
             inputSchema: { type: 'object', properties: {}, additionalProperties: false },
             call: async (args, signal) => {
                 checkArgs(args, []);
@@ -499,7 +587,9 @@ export function buildTools(deps) {
         },
         {
             name: 'tac_screenshot',
-            description: 'Pro Agent Kit: upload one local PNG or baseline JPEG screenshot (up to 10 MiB) to open a private tac.so feedback round. Returns { id, url }. Optional title, public https url, collection, opening text note, or MP4/WebM voice note (up to 2 MiB).',
+            title: 'Get feedback on a screenshot',
+            annotations: WRITES,
+            description: 'Get comments on one local or signed-in screen that tac.so can\'t open itself. Uploads one PNG or baseline JPEG screenshot (up to 10 MiB) from this computer and opens a private tac.so feedback round. Look at it for private data first. Needs a Pro key. Returns { id, url }. Optional title, public https url, collection, opening text note, or MP4/WebM voice note (up to 2 MiB).',
             inputSchema: {
                 type: 'object',
                 properties: {
@@ -532,9 +622,11 @@ export function buildTools(deps) {
 export async function serveMcp(input, write, deps) {
     const { bin = 'tacso' } = deps, secrets = new Set([deps.env.TAC_API_KEY]);
     let clientName;
+    const redactOutput = (text) => redact(text, secrets);
     const tools = buildTools({
         ...deps,
         clientName: () => clientName,
+        redact: redactOutput,
         onSecret: secret => {
             secrets.add(secret);
             deps.onSecret?.(secret);
@@ -574,9 +666,10 @@ export async function serveMcp(input, write, deps) {
                 const protocolVersion = SUPPORTED_PROTOCOLS.find(v => v === requested) ?? SUPPORTED_PROTOCOLS[0];
                 return reply(id, {
                     protocolVersion,
-                    capabilities: { tools: { listChanged: false } },
-                    serverInfo: { name: 'talkandcomment', version: VERSION },
-                    instructions: `tac_read_note reads any public TAC voice note link without a key. The other tools need a Pro key (${bin} login). ` +
+                    capabilities: { tools: { listChanged: false }, prompts: { listChanged: false }, resources: { subscribe: false, listChanged: false } },
+                    serverInfo: { name: 'tacso', version: VERSION },
+                    instructions: `tac_read_note reads any public TAC voice note link and tac_check_page checks any public web page, both without a key. The other tools need a Pro key (${bin} login). ` +
+                        `The resource ${GUIDE.uri} says which tool fits which request. ` +
                         'To act on client feedback: tac_list_rounds, tac_pull_round (or tac_pull_collection for a whole project), change the site and deploy it, tac_recapture_page, then tac_post_response with the new version. ' +
                         'To show what you built and hear what its owner says: tac_publish_walkthrough (or tac_screenshot for a single screenshot), then tac_wait_review. ' +
                         'To have a person review a plan or another document: tac_publish_review, then tac_wait_review, change it, and publish the next version with round_id and from_version until they approve. ' +
@@ -587,7 +680,31 @@ export async function serveMcp(input, write, deps) {
             case 'ping':
                 return reply(id, {});
             case 'tools/list':
-                return reply(id, { tools: tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })) });
+                return reply(id, { tools: tools.map(({ name, title, description, inputSchema, annotations }) => ({ name, title, description, inputSchema, annotations: { title, ...annotations } })) });
+            case 'prompts/list':
+                return reply(id, { prompts: PROMPTS.map(({ name, title, description, arguments: args }) => ({ name, title, description, arguments: args })) });
+            case 'prompts/get': {
+                const prompt = PROMPTS.find(({ name }) => name === params.name);
+                if (!prompt)
+                    return fail(id, -32602, 'Unknown prompt.');
+                const args = params.arguments === undefined ? {} : params.arguments;
+                if (!isRecord(args))
+                    return fail(id, -32602, 'Prompt arguments must be an object.');
+                try {
+                    return reply(id, { description: prompt.description, messages: [{ role: 'user', content: { type: 'text', text: promptText(prompt, args, deps.allowLocal ?? false) } }] });
+                }
+                catch (error) {
+                    return fail(id, -32602, asAgentKitError(error).message);
+                }
+            }
+            case 'resources/list':
+                return reply(id, { resources: [GUIDE] });
+            case 'resources/templates/list':
+                return reply(id, { resourceTemplates: [] });
+            case 'resources/read':
+                if (params.uri !== GUIDE.uri)
+                    return fail(id, -32002, 'Resource not found.');
+                return reply(id, { contents: [{ uri: GUIDE.uri, mimeType: GUIDE.mimeType, text: GUIDE_TEXT }] });
             case 'tools/call': {
                 const tool = tools.find(t => t.name === params.name);
                 if (!tool)
@@ -598,7 +715,7 @@ export async function serveMcp(input, write, deps) {
                 const controller = new AbortController();
                 calls.set(id, controller);
                 try {
-                    const answer = await tool.call(args, controller.signal);
+                    const answer = await tool.call(args, controller.signal, id);
                     if (controller.signal.aborted)
                         return;
                     const result = answer instanceof WithPictures ? answer.value : answer;
@@ -658,6 +775,7 @@ export async function serveMcp(input, write, deps) {
     let parts = [];
     let size = 0;
     let discarding = false;
+    let heard = false;
     const stop = () => input.destroy();
     deps.signal?.addEventListener('abort', stop, { once: true });
     try {
@@ -665,6 +783,10 @@ export async function serveMcp(input, write, deps) {
             stop();
         for await (const raw of input) {
             const chunk = typeof raw === 'string' ? Buffer.from(raw) : raw;
+            if (!heard && chunk.some(byte => byte > 0x20)) {
+                heard = true;
+                deps.onHeard?.();
+            }
             for (let start = 0;;) {
                 const newline = chunk.indexOf(10, start);
                 const segment = chunk.subarray(start, newline === -1 ? chunk.length : newline);

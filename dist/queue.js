@@ -69,7 +69,7 @@ const REFUSED = {
     invalid_handle: '--handle has up to 24 letters, digits, spaces, dots, hyphens or underscores, like @sam or M.K.',
     invalid_site: '--site has to be a public site.',
 };
-function later(seconds) {
+export function later(seconds) {
     const minutes = Math.ceil(seconds / 60);
     return minutes === 1 ? 'a minute' : minutes < 120 ? `${minutes} minutes` : `${Math.ceil(minutes / 60)} hours`;
 }

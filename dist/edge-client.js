@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { parseContext, parseGeometry, parseViewport } from './artifact.js';
+import { parseContext, parseGeometry, parseViewport, sanitizeOneLine } from './artifact.js';
 import { parseFinding, parsePass } from './engine.js';
 import { AgentKitError, asAgentKitError, PRO_URL, SEAT_HELP } from './errors.js';
 import { boundedBytes, boundedRequest, isRecord, parseJsonBody } from './http.js';
 import { assertLabel } from './label.js';
+import { parseRoundMedia, parseTime, wellFormed } from './media.js';
 import { assertCollection, assertRoundId, checkCaptureTarget, COLLECTION_RULE, isCollection, resolveBaseUrl, resolveEdgeUrl, ROUND_ID } from './url-policy.js';
 import { assertVoice, VOICE_RULE, voiceField } from './voices.js';
 import { documentText, imageType, sizeText, WALKTHROUGH_LIMITS } from './walkthrough.js';
@@ -29,6 +30,7 @@ const CODE = /^[a-z_]{1,40}$/;
 const SHA256 = /^[0-9a-f]{64}$/;
 const MAX_BLOCKS = 2000;
 const MAX_EDGE_BYTES = 1024 * 1024;
+export const OUTPUT_MAX_BYTES = 1024 * 1024;
 export const MAX_SCREEN_BYTES = 10 * 1024 * 1024;
 const SCREEN_TIMEOUT_MS = 60_000;
 const TOKEN_SKEW_MS = 30_000;
@@ -36,6 +38,33 @@ const CAPTURE_POLL_MS = 3_000;
 const PULL_MAX_PAGES = 20;
 const NO_SEAT = `This account has no tac.so seat (ineligible). ${SEAT_HELP} Already on Pro? Write to support@talkandcomment.com.`;
 export const LIMITS = { prompt: 4000, summary: 20_000, title: 200, choices: 10, choice: 200 };
+export function fitFeedbackPage(page, measure, maxBytes, minKeep = 1) {
+    if (page.submissions.length <= minKeep || measure(page) <= maxBytes)
+        return page;
+    let lo = Math.max(1, minKeep);
+    let hi = page.submissions.length;
+    while (lo < hi) {
+        const mid = Math.ceil((lo + hi) / 2);
+        const candidate = {
+            ...page,
+            submissions: page.submissions.slice(0, mid),
+            cursor: page.submissions[mid - 1].seq,
+            has_more: true,
+        };
+        if (measure(candidate) <= maxBytes)
+            lo = mid;
+        else
+            hi = mid - 1;
+    }
+    if (lo === page.submissions.length)
+        return page;
+    return {
+        ...page,
+        submissions: page.submissions.slice(0, lo),
+        cursor: page.submissions[lo - 1].seq,
+        has_more: true,
+    };
+}
 const bad = (what) => new AgentKitError('bad_response', `tac.so answered with an unexpected ${what}.`);
 function boundedText(value, max, what, required = true) {
     if (typeof value !== 'string' || value.trim().length > max || (required && !value.trim())) {
@@ -57,7 +86,7 @@ function safeInt(value, what) {
     return value;
 }
 const roundUrl = (id) => `https://tac.so/r/${id}`;
-const oneLine = (value) => value?.replace(/[\s\p{Cc}\p{Bidi_Control}]+/gu, ' ').trim() || null;
+const oneLine = (value) => sanitizeOneLine(value, 4096);
 function revision(value) {
     if (!Number.isInteger(value) || value < 1 || value > 2_147_483_647) {
         throw new AgentKitError('usage', '--from must be the positive version number you reviewed.');
@@ -118,9 +147,19 @@ function parseReviewer(name) {
         return null;
     if (typeof name !== 'string')
         throw bad('reviewer');
-    return name.slice(0, 200);
+    return wellFormed(name).slice(0, 200);
 }
-function parseSubmission(value, roundId) {
+function parseMediaList(value) {
+    if (value === undefined)
+        return undefined;
+    if (!Array.isArray(value) || value.length > 20)
+        throw bad('media');
+    return value.flatMap(item => {
+        const parsed = parseRoundMedia(item);
+        return parsed ? [parsed] : [];
+    });
+}
+function parseSubmission(value, roundId, media) {
     if (!isRecord(value) || !Array.isArray(value.notes) || value.notes.length > 200)
         throw bad('submission');
     return {
@@ -138,13 +177,17 @@ function parseSubmission(value, roundId) {
             if (context && ((voice === null && (note.voice !== null || note.transcript !== null)) ||
                 (voice !== null && typeof note.transcript !== 'string')))
                 throw bad('screenshot voice');
+            const rawAnchor = note.time_anchor === undefined ? null : parseTime(note.time_anchor, media);
+            const time_anchor = rawAnchor && (screen === null || rawAnchor.screen_id === screen) ? rawAnchor : null;
+            const rawTranscript = optionalStr(note.transcript);
             return {
                 id: str(note.id, 'note id', 128),
-                text: str(note.text ?? '', 'note text', 100_000),
-                transcript: optionalStr(note.transcript),
+                text: wellFormed(str(note.text ?? '', 'note text', 100_000)),
+                transcript: rawTranscript === null ? null : wellFormed(rawTranscript),
                 screen_id: screen,
                 ...(context ? { context } : {}),
                 geometry: parseGeometry(note.geometry),
+                ...(time_anchor ? { time_anchor } : {}),
                 voice_ms: voice,
                 ...parseReply(note),
             };
@@ -160,10 +203,12 @@ function parseFeedback(value) {
     const findings = value.findings === undefined ? [] : value.findings;
     if (!Array.isArray(findings) || findings.length > 500)
         throw bad('findings');
+    const media = parseMediaList(value.media);
     return {
         trust: 'untrusted',
         round,
-        submissions: value.submissions.map(submission => parseSubmission(submission, round.id)),
+        ...(media !== undefined ? { media } : {}),
+        submissions: value.submissions.map(submission => parseSubmission(submission, round.id, media ?? [])),
         ...(findings.length ? { findings: findings.map(parseFinding) } : {}),
         ...(value.findings_omitted ? { findings_omitted: safeInt(value.findings_omitted, 'findings count') } : {}),
         cursor: safeInt(value.cursor, 'cursor'),
@@ -202,6 +247,7 @@ function parseDetail(value) {
     const { stops } = value;
     if (stops !== undefined && (!Array.isArray(stops) || stops.length > 200))
         throw bad('stops');
+    const media = parseMediaList(value.media);
     return {
         trust: 'untrusted',
         round: parseRound(value.round),
@@ -210,6 +256,7 @@ function parseDetail(value) {
             const name = isRecord(asset) ? oneLine(optionalStr(asset.name, WALKTHROUGH_LIMITS.name)) : null;
             return { ...screen, ...(name ? { name } : {}) };
         }),
+        ...(media !== undefined ? { media } : {}),
         engine_passes: value.engine_passes.map(parsePass),
         ...(stops ? { stops: stops.map(parseStop) } : {}),
     };
@@ -345,6 +392,7 @@ const REFUSALS = {
     unknown_block: ['usage', 'A document has no such block. Give the exact words of one block in quote. If several blocks have them, add block_id.'],
     unknown_screen: ['usage', 'The round has no such picture. talkandcomment rounds inspect lists the ones it has.'],
     invalid_collection: ['usage', COLLECTION_RULE],
+    not_reviewable: ['round_closed', 'Audio rounds cannot be reviewed by a review engine.'],
 };
 const BAD_RECORDING = 'tac.so could not read the voice recording. Send an MP4 or WebM audio file up to 2 MiB and 60 seconds.';
 const cancelled = () => new AgentKitError('timeout', 'The request was cancelled.');
@@ -502,6 +550,8 @@ export class EdgeClient {
         }
         if (s === 409 || s === 410)
             return new AgentKitError('round_closed', `The round no longer accepts this action${suffix}.`, s);
+        if (s === 451 && code === 'audio_blocked')
+            return new AgentKitError('round_closed', 'This audio was taken down after a notice (audio_blocked).', s);
         if (s === 429)
             return new AgentKitError('unavailable', 'tac.so is rate limiting this key; retry later.', s, result.retryAfter);
         if (s === 400 || s === 413 || s === 422)
@@ -725,14 +775,25 @@ export class EdgeClient {
             throw bad('feedback round');
         return page;
     }
-    async pull(roundId, after = 0, signal, { maxPages = PULL_MAX_PAGES, fits = () => true } = {}) {
+    async pull(roundId, after = 0, signal, { maxPages = PULL_MAX_PAGES, fits = () => true, budget } = {}) {
         let all = await this.feedback(roundId, after, signal);
+        if (budget && budget.measure(all) > budget.maxBytes) {
+            return fitFeedbackPage(all, budget.measure, budget.maxBytes, 1);
+        }
         let room = fits(all);
         for (let pages = 1; room && all.has_more && pages < maxPages; pages++) {
             const next = await this.feedback(roundId, all.cursor, signal);
             if (next.cursor <= all.cursor)
                 throw bad('cursor');
             const longer = { ...all, ...next, submissions: [...all.submissions, ...next.submissions] };
+            if (budget && budget.measure(longer) > budget.maxBytes) {
+                const trimmed = fitFeedbackPage(longer, budget.measure, budget.maxBytes, all.submissions.length);
+                if (trimmed.submissions.length > all.submissions.length)
+                    return trimmed;
+                if (all.submissions.length === 0)
+                    return { ...all, has_more: true };
+                return { ...all, has_more: true };
+            }
             room = fits(longer);
             if (room)
                 all = longer;
@@ -744,7 +805,8 @@ export class EdgeClient {
         let cursor = options.after ?? 0;
         const signal = eitherSignal(this.options.signal, options.signal);
         for (let polls = 1;; polls++) {
-            const page = await this.pull(roundId, cursor, options.signal);
+            const pullOpts = options.budget || options.fits ? { ...(options.budget ? { budget: options.budget } : {}), ...(options.fits ? { fits: options.fits } : {}) } : undefined;
+            const page = await this.pull(roundId, cursor, options.signal, pullOpts);
             cursor = page.cursor;
             const status = page.submissions.length ? 'feedback'
                 : page.round.state === 'approved' ? 'approved'

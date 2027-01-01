@@ -1,0 +1,39 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.TalkAndComment/tacso",
+  "title": "tacso",
+  "description": "Read voice notes and check live pages with no key. Get people's feedback on UI work (Pro).",
+  "version": "4.17.0",
+  "websiteUrl": "https://tac.so",
+  "repository": {
+    "url": "https://github.com/TalkAndComment/cli",
+    "source": "github",
+    "id": "1511095205"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "tacso",
+      "version": "4.17.0",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "TAC_API_KEY",
+          "description": "Personal agent key for review rounds (Pro). Reading voice notes and checking public pages work without it.",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}

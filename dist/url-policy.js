@@ -18,6 +18,8 @@ const unsafe = (message) => new AgentKitError('unsafe_url', message);
 function parseUrl(input, what) {
     if (input.length > MAX_URL_CHARS)
         throw unsafe(`${what} is longer than ${MAX_URL_CHARS} characters.`);
+    if (/[\t\n\r\\]/.test(input))
+        throw unsafe(`${what} has a line break, a tab or a backslash in it.`);
     try {
         return new URL(input);
     }
@@ -109,6 +111,7 @@ function ipv4Blocked(octets) {
         (a === 172 && b >= 16 && b <= 31) ||
         (a === 192 && b === 0 && (c === 0 || c === 2)) ||
         (a === 192 && b === 168) ||
+        (a === 192 && b === 88 && c === 99) ||
         (a === 198 && (b === 18 || b === 19)) ||
         (a === 198 && b === 51 && c === 100) ||
         (a === 203 && b === 0 && c === 113));
@@ -149,7 +152,7 @@ function ipv6Blocked(h) {
         return true;
     return (h0 & 0xe000) !== 0x2000;
 }
-const PRIVATE_SUFFIXES = ['.localhost', '.local', '.internal', '.intranet', '.lan', '.home.arpa', '.corp', '.test', '.invalid', '.example'];
+const PRIVATE_SUFFIXES = ['.ts.net', '.localhost', '.local', '.internal', '.intranet', '.lan', '.home.arpa', '.corp', '.test', '.invalid', '.example'];
 export function checkCaptureTarget(input, allowLocal = false) {
     const url = parseUrl(input.trim(), 'The page URL');
     if (url.protocol !== 'https:' && url.protocol !== 'http:')
@@ -171,8 +174,23 @@ export function checkCaptureTarget(input, allowLocal = false) {
             throw unsafe('Private, loopback and link-local addresses cannot be captured.');
         return url.href;
     }
-    if (host === 'localhost' || !host.includes('.') || PRIVATE_SUFFIXES.some(suffix => host.endsWith(suffix))) {
+    if (host === 'localhost' || !host.includes('.') || PRIVATE_SUFFIXES.some(suffix => `.${host}`.endsWith(suffix))) {
         throw unsafe('Only public hostnames can be captured.');
     }
+    return url.href;
+}
+const SECRET_WORDS = new Set(('token accesstoken idtoken refreshtoken authtoken key apikey secret clientsecret auth authorization oauth bearer password passwd passphrase pwd ' +
+    'session sessionid phpsessid jsessionid sid sig signature credential credentials code otp cookie csrf xsrf share invite jwt').split(' '));
+function namesSecret(address) {
+    let text = address;
+    for (let layer = 0; layer < 2; layer++)
+        text = text.replace(/%([0-7][0-9a-f])/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+    return [...text.matchAll(/[?&;#]([^?&;#=]+)/g)].some(([, name = '']) => name.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase().split(/[^a-z0-9]+/).some(word => SECRET_WORDS.has(word)));
+}
+export function checkPublicTarget(input, allowLocal = false) {
+    const url = new URL(checkCaptureTarget(input, allowLocal));
+    if (namesSecret(url.href))
+        throw unsafe('The page URL seems to hold a token, a key, a code or another secret, and the result of this check is public. Use an address without it.');
+    url.hash = '';
     return url.href;
 }

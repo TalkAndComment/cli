@@ -1,0 +1,88 @@
+name: Publish to the MCP Registry
+
+# Started by hand, and a dry run unless `publish` is ticked. It publishes server.json, the entry of `tacso` in the
+# official MCP Registry. It never publishes to npm: the version has to be there first, with its mcpName.
+#
+# GitHub's OIDC token names the owner of the repository the workflow runs in, and the Registry lets that owner publish
+# io.github.<owner>/* and nothing else. The entry is io.github.TalkAndComment/tacso, so only a run in a repository of
+# TalkAndComment can publish it. Anywhere else this is a dry run, and asking for more fails with that reason. The file
+# also works as it is in a repository that has server.json at its root.
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish for real. Left off, everything is checked and nothing is published.
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: publish-mcp-registry
+  cancel-in-progress: false
+
+env:
+  PUBLISHER_VERSION: 1.8.68
+  PUBLISHER_SHA256: fa5afe0e023bebf4e009d22a719542de96854914d0337d4e619867196c31f362
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Find server.json and the publisher
+        run: |
+          mkdir "$RUNNER_TEMP/entry"
+          if [ -f server.json ]; then cp server.json "$RUNNER_TEMP/entry/"; else cp packages/agent-kit/server.json "$RUNNER_TEMP/entry/"; fi
+          curl -fsSL -o "$RUNNER_TEMP/publisher.tar.gz" "https://github.com/modelcontextprotocol/registry/releases/download/v${PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz"
+          echo "${PUBLISHER_SHA256}  $RUNNER_TEMP/publisher.tar.gz" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/publisher.tar.gz" -C "$RUNNER_TEMP/entry" mcp-publisher
+      - name: Check the entry
+        working-directory: ${{ runner.temp }}/entry
+        run: ./mcp-publisher validate server.json --offline
+      - name: Check what publishing needs
+        working-directory: ${{ runner.temp }}/entry
+        env:
+          PUBLISH: ${{ inputs.publish }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          name=$(jq -er .name server.json)
+          package=$(jq -er '.packages[0] | .identifier + "@" + .version' server.json)
+          missing=()
+          [ "${name%%/*}" = "io.github.${GITHUB_REPOSITORY_OWNER}" ] || missing+=("A run in ${GITHUB_REPOSITORY} may only publish io.github.${GITHUB_REPOSITORY_OWNER}/*, not ${name}. Run this workflow in a repository of that owner.")
+          [ "${GITHUB_REF}" = "refs/heads/${DEFAULT_BRANCH}" ] || missing+=("Publish from ${DEFAULT_BRANCH}.")
+          published=$(npm view "${package}" mcpName 2>/dev/null || true)
+          [ "${published}" = "${name}" ] || missing+=("npm has no ${package} with the mcpName ${name} yet.")
+          level=warning
+          [ "${PUBLISH}" != true ] || level=error
+          for reason in "${missing[@]}"; do echo "::${level}::${reason}"; done
+          [ "${PUBLISH}" != true ] || [ "${#missing[@]}" -eq 0 ]
+      - uses: actions/upload-artifact@v7
+        if: inputs.publish
+        with:
+          name: entry
+          path: ${{ runner.temp }}/entry
+          retention-days: 1
+
+  publish:
+    if: inputs.publish
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+    steps:
+      # What was checked is what is published. Nothing else from the repository runs beside the token.
+      - uses: actions/download-artifact@v8
+        with:
+          name: entry
+      - run: |
+          chmod +x mcp-publisher
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish server.json
